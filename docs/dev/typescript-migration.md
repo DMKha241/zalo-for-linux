@@ -24,7 +24,7 @@ but most files still carry `// @ts-nocheck`.
 | Explicit `any`                  | 0 (the only match is a comment) |
 | Tests                           | 434 passing, 0 failing          |
 | `typecheck` / `lint` / `format` | all passing (`strict: false`)   |
-| Runtime target                  | Electron 43, Node 22.18+        |
+| Runtime target                  | Electron 44, Node 24.23+        |
 
 Do not read "typecheck passes" as "the code is typed": with `strict: false` and
 `@ts-nocheck`, most files are only syntax-checked. Wave 2 onwards removes that

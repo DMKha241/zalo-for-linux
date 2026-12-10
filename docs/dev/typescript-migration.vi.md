@@ -24,7 +24,7 @@ lớn vẫn còn `// @ts-nocheck`.
 | `any` tường minh                | 0 (kết quả grep duy nhất là comment) |
 | Test                            | 434 pass, 0 fail                     |
 | `typecheck` / `lint` / `format` | đều pass (`strict: false`)           |
-| Runtime đích                    | Electron 43, Node 22.18+             |
+| Runtime đích                    | Electron 44, Node 24.23+             |
 
 Đừng hiểu "typecheck pass" là "code đã có type": với `strict: false` và
 `@ts-nocheck`, phần lớn file chỉ được kiểm tra cú pháp. Từ Wave 2 trở đi, nợ này

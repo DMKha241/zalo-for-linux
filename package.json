@@ -58,7 +58,7 @@
     "@ast-grep/napi": "^0.51.1",
     "@electron/asar": "^4.0.1",
     "@types/node": "^24.19.4",
-    "electron": "^43.8.7",
+    "electron": "^44.12.2",
     "electron-builder": "^26.0.12",
     "nan": "^2.18.0",
     "node-addon-api": "^8.9.2",
