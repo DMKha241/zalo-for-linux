@@ -85,9 +85,6 @@ function createWindowStateController({
     let win = null;
     let normalBounds = null;
     let maximized = false;
-    // Electron's getNormalBounds() is right until a maximized window has been
-    // hidden once; after that it returns the maximized bounds.
-    let normalBoundsTrusted = true;
     // State to restore on the next show, taken when the window gets hidden.
     let pending = null;
     // After re-showing a maximized window, the WM's restore geometry is gone:
@@ -121,12 +118,7 @@ function createWindowStateController({
 
     function readState() {
         maximized = win.isMaximized();
-        if (!maximized) {
-            normalBounds = win.getBounds();
-            normalBoundsTrusted = true;
-        } else if (normalBoundsTrusted || !normalBounds) {
-            normalBounds = win.getNormalBounds();
-        }
+        normalBounds = maximized ? win.getNormalBounds() : win.getBounds();
     }
 
     function save() {
@@ -150,7 +142,6 @@ function createWindowStateController({
             saveTimer = null;
         }
         if (!win.isFullScreen()) readState();
-        if (maximized) normalBoundsTrusted = false;
         pending = { maximized, bounds: normalBounds };
         writeStateFile();
     }
