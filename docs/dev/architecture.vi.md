@@ -47,7 +47,6 @@ zalo-for-linux/
 │       └── zocr      # Daemon nhận diện chữ OCR & ONNX runtime (Rust)
 ├── package.json      # Metadata dự án + cấu hình electron-builder
 ├── plugins           # Các plugin/extension của Zalo for Linux
-│   ├── launcher-badge# Hiển thị số tin nhắn chưa đọc trên dock
 │   ├── capture-delay # Cung cấp thời gian chờ trước khi Zalo chạy zcap
 │   ├── start-hidden  # Khởi động ẩn trong khay hệ thống
 │   ├── tray-badge    # Vẽ số tin nhắn chưa đọc lên icon khay hệ thống

@@ -34,18 +34,6 @@ describe('Scripts & Patches Integration', () => {
         }
     });
 
-    it('does not rewrite the main bundle when the notification badge patch is already current', () => {
-        const patch = require(
-            path.join(__dirname, '..', 'scripts', 'patches', 'patch-notification-badge'),
-        );
-        const first = patch.patchContent('const main = true;');
-        assert.equal(first.status, 'patched');
-        assert.ok(first.content.includes(patch.PATCH_START));
-        const second = patch.patchContent(first.content);
-        assert.equal(second.status, 'already');
-        assert.equal(second.content, first.content);
-    });
-
     it('does not append the Linux exclusion repeatedly in the os-sys-info main guard', () => {
         const patch = require(
             path.join(__dirname, '..', 'scripts', 'patches', 'patch-os-sys-info'),

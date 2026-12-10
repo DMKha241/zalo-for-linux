@@ -24,7 +24,6 @@ const patchOsSysInfo = require('../patches/patch-os-sys-info');
 const patchZcallNative = require('../patches/patch-zcall-native');
 const patchZcapLinux = require('../patches/patch-zcap-linux');
 const patchScreenshotModeMenu = require('../patches/patch-screenshot-mode-menu');
-const patchNotificationBadge = require('../patches/patch-notification-badge');
 const patchNetworkAndSync = require('../patches/patch-network-and-sync-fix');
 const patchDevtools = require('../patches/patch-devtools');
 const { patchXdgUserDirs } = require('../patches/patch-xdg-user-dirs');
@@ -64,12 +63,6 @@ function createMainJsTailContentSteps() {
             name: 'patch-zcall-native-main',
             transform: ({ content }) => ({
                 content: patchZcallNative.patchMainContent(content, mainJsPath).content,
-            }),
-        },
-        {
-            name: 'patch-notification-badge-main',
-            transform: ({ content }) => ({
-                content: patchNotificationBadge.patchContent(content).content,
             }),
         },
         createXdgContentStep(),
@@ -471,7 +464,6 @@ async function runMainDistGroup() {
         { name: 'patch-db-cross-v4', args: [] },
         { name: 'patch-os-sys-info', args: [{ skipGroupedMainJs: true }] },
         { name: 'patch-zcall-native', args: [undefined, { skipGroupedMainJs: true }] },
-        { name: 'patch-notification-badge', args: [{ skipGroupedMainJs: true }] },
         { name: 'patch-zadark-keep', args: [] },
     ];
     for (const { name, args } of remaining) {

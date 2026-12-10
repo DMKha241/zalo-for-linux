@@ -57,7 +57,7 @@ Bảng tra cứu nhanh các lỗi phổ biến khi cài đặt và sử dụng Z
 
 - **Huy hiệu đếm số tin nhắn chưa đọc (Badge Counter):**
     - **Lỗi:** Icon trên thanh dock hoặc khay hệ thống không hiện số tin nhắn chưa đọc.
-    - **Khắc phục:** Tích hợp huy hiệu số đếm cho các môi trường desktop Unity/KDE/GNOME và vẽ trực tiếp số lên icon khay hệ thống.
+    - **Khắc phục:** Vẽ trực tiếp số tin nhắn chưa đọc lên icon khay hệ thống; Electron 44 đã bỏ giao thức badge dock của Unity.
     - **Đóng góp:** [@akimiya7742](https://github.com/akimiya7742) ([PR #43](https://github.com/VN-Linux-Family/zalo-for-linux/pull/43)), [@namtao](https://github.com/namtao) ([PR #151](https://github.com/VN-Linux-Family/zalo-for-linux/pull/151)).
 
 - **Công cụ chụp màn hình trong ứng dụng:**

@@ -57,7 +57,7 @@ Quick diagnostic lookup table for common runtime and configuration issues on Lin
 
 - **Unread Message Badge Count:**
     - **Issue:** Dock/tray icon showed no badge indicator for unread messages.
-    - **Solution:** Implemented badge counter support for Unity/KDE/GNOME dock protocols and custom number renderer over tray icon.
+    - **Solution:** Draws the unread count onto the tray icon; Electron 44 removed the Unity dock badge protocol.
     - **Credits:** [@akimiya7742](https://github.com/akimiya7742) ([PR #43](https://github.com/VN-Linux-Family/zalo-for-linux/pull/43)), [@namtao](https://github.com/namtao) ([PR #151](https://github.com/VN-Linux-Family/zalo-for-linux/pull/151)).
 
 - **In-App Screenshot Tool:**

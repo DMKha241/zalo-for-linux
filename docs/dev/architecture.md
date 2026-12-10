@@ -47,7 +47,6 @@ zalo-for-linux/
 ├── package.json           # Project metadata + build config
 ├── package-lock.json      # Project lock files
 ├── plugins                # Zalo submodules/plugins
-│   ├── launcher-badge     # Displays the unread messages
 │   ├── capture-delay      # Supplies the configured delay before Zalo spawns zcap
 │   ├── start-hidden       # Allows the app to start hidden in the tray
 │   ├── tray-badge         # Draws the unread count onto the tray icon

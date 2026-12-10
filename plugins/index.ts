@@ -2,7 +2,6 @@
 'use strict';
 
 // Feature plugins
-const launcherBadgePlugin = require('./launcher-badge');
 const trayBadgePlugin = require('./tray-badge');
 const userscriptsPlugin = require('./userscripts');
 const languageCorePlugin = require('./language-core');
@@ -77,13 +76,7 @@ function register(context = {}) {
     // 2. Standalone IPC/UI plugins
     safeRegister('trayBadge', () => {
         if (trayBadgePlugin && typeof trayBadgePlugin.register === 'function') {
-            trayBadgePlugin.register({ app, tray, nativeImage, appDir, iconPath });
-        }
-    });
-
-    safeRegister('launcherBadge', () => {
-        if (launcherBadgePlugin && typeof launcherBadgePlugin.register === 'function') {
-            launcherBadgePlugin.register({ app, ipcMain });
+            trayBadgePlugin.register({ app, ipcMain, tray, nativeImage, appDir, iconPath });
         }
     });
 
@@ -194,7 +187,6 @@ module.exports = {
     register,
     updateLanguage,
     _plugins: {
-        launcherBadgePlugin,
         trayBadgePlugin,
         userscriptsPlugin,
         languageCorePlugin,

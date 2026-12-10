@@ -455,7 +455,7 @@ describe('Shared-File AST Patch Pipeline & Bounded Pool', () => {
         }
     });
 
-    it('batches native-loader and badge main.js transforms after the existing main bundle steps', () => {
+    it('batches native-loader main.js transforms after the existing main bundle steps', () => {
         const app = fs.mkdtempSync(path.join(os.tmpdir(), 'zalo-main-tail-io-'));
         const mainDist = path.join(app, 'main-dist');
         fs.mkdirSync(mainDist);
@@ -465,13 +465,11 @@ describe('Shared-File AST Patch Pipeline & Bounded Pool', () => {
       const fs = require('node:fs');
       const os = require('./build/scripts/patches/patch-os-sys-info');
       const zcall = require('./build/scripts/patches/patch-zcall-native');
-      const badge = require('./build/scripts/patches/patch-notification-badge');
       const network = require('./build/scripts/patches/patch-network-and-sync-fix');
       network.patchMainContent = content => ({ content: content + '|network' });
       network.verifyMainContent = () => {};
       os.patchMainContent = content => ({ content: content + '|os' });
       zcall.patchMainContent = content => ({ content: content + '|zcall' });
-      badge.patchContent = content => ({ content: content + '|badge' });
       let reads = 0, writes = 0;
       const read = fs.readFileSync, write = fs.writeFileSync;
       const target = require('node:path').join(process.env.ZALO_APP_DIR, 'main-dist', 'main.js');
@@ -494,10 +492,9 @@ describe('Shared-File AST Patch Pipeline & Bounded Pool', () => {
             assert.deepEqual(evidence.applied, [
                 'patch-os-sys-info-main',
                 'patch-zcall-native-main',
-                'patch-notification-badge-main',
                 'patch-network-and-sync-fix-main',
             ]);
-            assert.equal(fs.readFileSync(target, 'utf8'), 'source|os|zcall|badge|network');
+            assert.equal(fs.readFileSync(target, 'utf8'), 'source|os|zcall|network');
         } finally {
             fs.rmSync(app, { recursive: true, force: true });
         }

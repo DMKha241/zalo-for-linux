@@ -164,7 +164,7 @@ Thứ tự bắt buộc: utils/build tools trước, runtime plugins sau, test c
       `patch-offline-startup`, `patch-call-signal-fix`
 - [ ] 3.5.6 Platform/UX: `patch-linux-guards`, `patch-shell-open-linux`,
       `patch-xdg-user-dirs`, `patch-flatpak-file-transfer`, `patch-devtools`,
-      `patch-auto-launch`, `patch-quit-no-show`, `patch-notification-badge`,
+      `patch-auto-launch`, `patch-quit-no-show`,
       `patch-auto-theme`, `patch-zadark-keep`, `patch-pasting-img`
 - [ ] 3.5.7 OCR/registry: `patch-zocr-pc-dist`, `patch-zocr-runtime`,
       `patch-plugin-component-registry`, `patch-zwalker`
@@ -178,7 +178,7 @@ Thứ tự bắt buộc: utils/build tools trước, runtime plugins sau, test c
       field thực dùng; liệt kê IPC channel + payload; liệt kê script classic
 - [ ] 3.6.1 Core: `plugins/index.ts`, `plugins/deep-link/index.ts`
 - [ ] 3.6.2 Tray/menu: `tray-menu/index.ts`, `tray-host/index.ts`,
-      `tray-badge/{index,badge-icon}.ts`, `launcher-badge/index.ts`
+      `tray-badge/{index,badge-icon}.ts`
 - [ ] 3.6.3 Window/state: `start-hidden/index.ts`, `window-state/index.ts`
 - [ ] 3.6.4 Advanced Settings: `advanced-settings/{index,inject-menu,store}.ts`
 - [ ] 3.6.5 Language Core: `language-core/{index,main-transport,renderer}.ts`
