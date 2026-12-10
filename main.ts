@@ -7,7 +7,6 @@ const {
     nativeImage,
     screen,
     dialog,
-    shell,
 } = require('electron');
 const { registerMainTransport } = require('./plugins/language-core/main-transport');
 const { buildTrayMenuTemplate } = require('./plugins/tray-menu');
@@ -145,19 +144,6 @@ if (process.platform === 'linux') {
         process.env.CHROME_DESKTOP = isFlatpak
             ? `${process.env.FLATPAK_ID || 'net.vietnamlinuxfamily.zalo_for_linux'}.desktop`
             : 'zalo.desktop';
-    }
-    if (isFlatpak) {
-        // Electron 22 crashes in Notification::Close() with libnotify's portal backend.
-        // Use the already permitted org.freedesktop.Notifications service instead.
-        process.env.NOTIFY_IGNORE_PORTAL = '1';
-    } else {
-        // Electron's shell.openPath() waits for xdg-open to exit on the UI thread
-        // (platform_util_linux.cc: OpenPath -> XDGUtil(..., wait_for_exit = true)).
-        // Opening a document in a handler that stays open (ONLYOFFICE, LibreOffice,
-        // an image viewer) froze the window - and MPRIS, tray and notification
-        // replies served from the same thread - until that window was closed.
-        // Flatpak builds use the async OpenURI portal instead.
-        require('./plugins/shell-open').install(shell);
     }
     const uid = process.getuid ? process.getuid() : 1000;
     const runtimeDir = process.env.XDG_RUNTIME_DIR || `/run/user/${uid}`;

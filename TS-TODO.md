@@ -179,8 +179,7 @@ Thứ tự bắt buộc: utils/build tools trước, runtime plugins sau, test c
 - [ ] 3.6.1 Core: `plugins/index.ts`, `plugins/deep-link/index.ts`
 - [ ] 3.6.2 Tray/menu: `tray-menu/index.ts`, `tray-host/index.ts`,
       `tray-badge/{index,badge-icon}.ts`, `launcher-badge/index.ts`
-- [ ] 3.6.3 Window/state: `start-hidden/index.ts`, `window-state/index.ts`,
-      `shell-open/index.ts`
+- [ ] 3.6.3 Window/state: `start-hidden/index.ts`, `window-state/index.ts`
 - [ ] 3.6.4 Advanced Settings: `advanced-settings/{index,inject-menu,store}.ts`
 - [ ] 3.6.5 Language Core: `language-core/{index,main-transport,renderer}.ts`
 - [ ] 3.6.6 Offline: `offline/{index,renderer,store}.ts`
@@ -226,7 +225,7 @@ Thứ tự bắt buộc: utils/build tools trước, runtime plugins sau, test c
       `patch-xdg-user-dirs`, `patch-zadark-translate`, `patch-zcall-callgate`
 - [ ] 3.9.4 Plugins: `plugins-badge-icon`, `plugins-dev-mode`,
       `plugins-orchestrator`, `plugins-recalled-messages`,
-      `plugins-screenshot`, `plugins-shell-open`, `plugins-stores`,
+      `plugins-screenshot`, `plugins-stores`,
       `plugins-zadark-flatpak`, `advanced-settings-native-runtime`,
       `advanced-settings-react-behavior`
 - [ ] 3.9.5 Scripts/build: `scripts-build-native`, `scripts-clean-unused`,
