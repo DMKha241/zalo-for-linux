@@ -75,6 +75,9 @@ jobs:
       - name: Security audit dependencies
         run: cargo audit
 
+      - name: Build Rust sqlite3 addon for runtime test
+        run: cargo build --release --locked -p sqlite3
+
       - name: Run Node.js tests
         run: npm test
 

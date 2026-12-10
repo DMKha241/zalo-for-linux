@@ -34,10 +34,55 @@ describe('Node.js Runtime Compatibility with Zalo-for-Linux Stack', () => {
         const sqlite3Path = [
             path.join(__dirname, '..', '..', 'app', 'native', 'nativelibs', 'sqlite3'),
             path.join(__dirname, '..', 'app', 'native', 'nativelibs', 'sqlite3'),
+            path.join(__dirname, '..', '..', 'target', 'release', 'sqlite3.node'),
+            path.join(__dirname, '..', 'target', 'release', 'sqlite3.node'),
+            path.join(
+                __dirname,
+                '..',
+                '..',
+                'native',
+                'addons',
+                'sqlite3',
+                'target',
+                'release',
+                'sqlite3.node',
+            ),
+            path.join(
+                __dirname,
+                '..',
+                'native',
+                'addons',
+                'sqlite3',
+                'target',
+                'release',
+                'sqlite3.node',
+            ),
         ].find((candidate) => fs.existsSync(candidate));
         assert.ok(sqlite3Path, 'Rust sqlite3 binding is not installed');
         const sqlite3 = require(sqlite3Path);
         assert.strictEqual(typeof sqlite3.Database, 'function');
+
+        if (sqlite3Path.endsWith('.node')) {
+            const db = new sqlite3.Database(':memory:');
+            await new Promise((resolve, reject) => {
+                db.exec('CREATE TABLE test_table (id INT, val TEXT)', (err) =>
+                    err ? reject(err) : resolve(),
+                );
+            });
+            await new Promise((resolve, reject) => {
+                db._run('INSERT INTO test_table VALUES (?, ?)', [1, 'sqlite_works'], (err) =>
+                    err ? reject(err) : resolve(),
+                );
+            });
+            const row = await new Promise((resolve, reject) => {
+                db._get('SELECT val FROM test_table WHERE id = ?', [1], (err, value) =>
+                    err ? reject(err) : resolve(value),
+                );
+            });
+            assert.strictEqual(row.val, 'sqlite_works');
+            await new Promise((resolve) => db.close(resolve));
+            return;
+        }
 
         const db = new sqlite3.Database(':memory:');
         const result = await new Promise((resolve, reject) => {
