@@ -5,7 +5,6 @@ curl
 wget
 ca-certificates
 xz-utils
-python3
 build-essential
 pkg-config
 libssl-dev

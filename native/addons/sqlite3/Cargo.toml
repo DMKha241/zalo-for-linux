@@ -1,0 +1,18 @@
+[package]
+name = "sqlite3"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Rust SQLite backend compatible with node-sqlite3"
+
+[lib]
+name = "sqlite3"
+crate-type = ["cdylib"]
+
+[dependencies]
+neon = "1.1.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+num-traits = "0.2"
+
+[lints]
+workspace = true

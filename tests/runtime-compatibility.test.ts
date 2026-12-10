@@ -28,8 +28,15 @@ describe('Node.js Runtime Compatibility with Zalo-for-Linux Stack', () => {
         assert.strictEqual(typeof asar.createPackage, 'function');
     });
 
-    it('loads and runs sqlite3 in-memory database', async () => {
-        const sqlite3 = require('sqlite3');
+    it('loads and runs the Rust sqlite3 binding in memory', async () => {
+        const path = require('path');
+        const fs = require('fs');
+        const sqlite3Path = [
+            path.join(__dirname, '..', '..', 'app', 'native', 'nativelibs', 'sqlite3'),
+            path.join(__dirname, '..', 'app', 'native', 'nativelibs', 'sqlite3'),
+        ].find((candidate) => fs.existsSync(candidate));
+        assert.ok(sqlite3Path, 'Rust sqlite3 binding is not installed');
+        const sqlite3 = require(sqlite3Path);
         assert.strictEqual(typeof sqlite3.Database, 'function');
 
         const db = new sqlite3.Database(':memory:');
