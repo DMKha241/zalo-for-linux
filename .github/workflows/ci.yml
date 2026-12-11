@@ -76,7 +76,9 @@ jobs:
         run: cargo audit
 
       - name: Build Rust sqlite3 addon for runtime test
-        run: cargo build --release --locked -p sqlite3
+        run: |
+          cargo build --release --locked -p sqlite3
+          cp target/release/libsqlite3.so target/release/sqlite3.node
 
       - name: Run Node.js tests
         run: npm test
