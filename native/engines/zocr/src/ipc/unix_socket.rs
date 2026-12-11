@@ -1,9 +1,9 @@
 use super::{
     handshake,
     protocol::{self, RawHeader},
-    reply, Output,
+    reply, reply_raw, Output,
 };
-use crate::{config::Config, engine::Engine, image};
+use crate::{config::Config, worker};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{
@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 pub struct SocketServer {
     pub path: PathBuf,
@@ -31,12 +31,12 @@ pub struct SocketServer {
 }
 impl SocketServer {
     pub fn start(
-        engine: Arc<Mutex<Engine>>,
         cfg: Config,
         global_stop: Arc<AtomicBool>,
         directory: &Path,
         token: String,
         output: Output,
+        worker_dir: PathBuf,
     ) -> Result<Self> {
         let mut random = [0u8; 8];
         let mut read = 0;
@@ -70,6 +70,21 @@ impl SocketServer {
         server.worker = Some(thread::Builder::new().name("zocr-socket".into()).spawn(
             move || {
                 while !stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+                    // Block in poll (1 s stop-check granularity) instead of
+                    // spinning accept every 10 ms: a new pipe wakes it at once.
+                    let mut fds = [rustix::event::PollFd::new(
+                        &listener,
+                        rustix::event::PollFlags::IN,
+                    )];
+                    let timeout = rustix::time::Timespec {
+                        tv_sec: 1,
+                        tv_nsec: 0,
+                    };
+                    match rustix::event::poll(&mut fds, Some(&timeout)) {
+                        Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
                     match listener.accept() {
                         Ok((stream, _)) => {
                             if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
@@ -82,12 +97,12 @@ impl SocketServer {
                             }
                             if let Err(error) = serve(
                                 stream,
-                                &engine,
                                 &cfg,
                                 &stop,
                                 &global_stop,
                                 token.as_bytes(),
                                 &output,
+                                &worker_dir,
                             ) {
                                 if !stop.load(Ordering::Relaxed)
                                     && !global_stop.load(Ordering::Relaxed)
@@ -99,9 +114,7 @@ impl SocketServer {
                                 *slot = None;
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) if e.kind() != io::ErrorKind::Interrupted => {
                             eprintln!("[zocr-host] socket accept: {e}");
                             break;
@@ -133,12 +146,12 @@ impl Drop for SocketServer {
 }
 fn serve(
     mut stream: UnixStream,
-    engine: &Arc<Mutex<Engine>>,
     cfg: &Config,
     stop: &AtomicBool,
     global_stop: &AtomicBool,
     token: &[u8],
     output: &Output,
+    worker_dir: &Path,
 ) -> Result<()> {
     stream.set_read_timeout(Some(cfg.frame_timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -157,7 +170,7 @@ fn serve(
         return Ok(());
     }
     super::event(output, 1, pid, "")?;
-    let result = serve_frames(stream, engine, cfg, stop, global_stop);
+    let result = serve_frames(stream, cfg, stop, global_stop, worker_dir);
     let detail = result
         .as_ref()
         .err()
@@ -168,10 +181,10 @@ fn serve(
 }
 fn serve_frames(
     stream: UnixStream,
-    engine: &Arc<Mutex<Engine>>,
     cfg: &Config,
     stop: &AtomicBool,
     global_stop: &AtomicBool,
+    worker_dir: &Path,
 ) -> Result<()> {
     let writer = stream.try_clone()?;
     // Buffer frames without conflating idle waiting with a partial-frame deadline.
@@ -197,7 +210,6 @@ fn serve_frames(
             }
             Err(e) => return Err(e.into()),
         }
-        let read_started = Instant::now();
         if let Err(e) = reader.read_exact(&mut header[1..]) {
             let _ = reply(
                 &mut writer,
@@ -226,41 +238,16 @@ fn serve_frames(
             );
             return Ok(());
         }
-        let read_micros = read_started.elapsed().as_micros();
-        let color_started = Instant::now();
-        let image = match image::raw(&raw, &data) {
-            Ok(i) => i,
-            Err(e) => {
-                reply(
-                    &mut writer,
-                    protocol::ERR_DECODE,
-                    &json!({"ok":false,"error":e.to_string()}),
-                )?;
-                continue;
-            }
-        };
-        let color_micros = color_started.elapsed().as_micros();
+        let mut body = Vec::with_capacity(28 + data.len());
+        body.push(worker::MODE_RAW);
+        body.extend_from_slice(&header);
+        body.extend_from_slice(&data);
         drop(data);
         if stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let result = engine
-            .lock()
-            .map_err(|_| anyhow::anyhow!("engine mutex poisoned"))?
-            .recognize(&image);
-        match result {
-            Ok(mut value) => {
-                super::input_profile(
-                    &mut value,
-                    cfg.benchmark_profile,
-                    &image::InputTimings {
-                        read_micros,
-                        decode_micros: 0,
-                        color_micros,
-                    },
-                );
-                reply(&mut writer, protocol::OK, &value)?;
-            }
+        match worker::request(worker_dir, &body) {
+            Ok(value) => reply_raw(&mut writer, &value)?,
             Err(e) => reply(
                 &mut writer,
                 protocol::ERR_INFER,

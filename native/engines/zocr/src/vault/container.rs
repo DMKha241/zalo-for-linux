@@ -19,7 +19,9 @@ pub struct Container {
     pub entries: [Entry; 4],
 }
 impl Container {
-    pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
+    /// Same validation over a header-only slice; `total` is the full container
+    /// length so entry ranges can be bounds-checked without reading the body.
+    pub fn parse_with_total(bytes: &[u8], total: usize) -> Result<Self, VaultError> {
         let err = |s| VaultError(s);
         if bytes.len() < 24 {
             return Err(err("model vault is smaller than its header"));
@@ -53,7 +55,7 @@ impl Container {
             let end = offset
                 .checked_add(len)
                 .ok_or_else(|| err("model vault length overflow"))?;
-            if offset < 140 || len < 16 || end > bytes.len() {
+            if offset < 140 || len < 16 || end > total {
                 return Err(err("model vault entry is out of bounds"));
             }
             if entries

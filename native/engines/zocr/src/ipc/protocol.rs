@@ -56,10 +56,12 @@ pub fn write_reply(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Res
         .checked_add(3)
         .filter(|&n| n <= MAX_CONTROL)
         .ok_or_else(|| invalid("response exceeds 1 MiB"))?;
-    writer.write_all(&(len as u32).to_le_bytes())?;
-    writer.write_all(&VERSION.to_le_bytes())?;
-    writer.write_all(&[kind])?;
-    writer.write_all(payload)?;
+    let mut frame = Vec::with_capacity(payload.len() + 7);
+    frame.extend_from_slice(&(len as u32).to_le_bytes());
+    frame.extend_from_slice(&VERSION.to_le_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
     writer.flush()
 }
 pub fn string_payload(text: &str) -> Vec<u8> {
@@ -91,14 +93,14 @@ pub fn pipe_token(payload: &[u8]) -> io::Result<&str> {
     }
     Ok(token)
 }
-pub fn image_path(payload: &[u8]) -> io::Result<&str> {
+pub fn image_request(payload: &[u8]) -> io::Result<(&str, &str)> {
     let mut data = payload;
     let path = take_string(&mut data)?;
-    let _format_hint = take_string(&mut data)?;
+    let hint = take_string(&mut data)?;
     if path.is_empty() || !data.is_empty() {
         return Err(invalid("invalid image path payload"));
     }
-    Ok(path)
+    Ok((path, hint))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct RawHeader {

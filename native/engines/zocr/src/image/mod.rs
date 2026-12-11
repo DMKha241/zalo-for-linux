@@ -6,6 +6,7 @@ use image::{
     ImageReader, Rgb, RgbImage,
 };
 use std::{
+    borrow::Cow,
     io::{Cursor, Read},
     path::Path,
     time::Instant,
@@ -78,17 +79,17 @@ pub fn raw(header: &RawHeader, data: &[u8]) -> Result<RgbImage> {
     }
     Ok(image)
 }
-pub fn cap(image: &RgbImage, max: u32) -> RgbImage {
+pub fn cap(image: &RgbImage, max: u32) -> Cow<'_, RgbImage> {
     let ratio = (f64::from(max) / f64::from(image.width().max(image.height()))).min(1.0);
     if ratio >= 1.0 {
-        return image.clone();
+        return Cow::Borrowed(image);
     }
-    imageops::resize(
+    Cow::Owned(imageops::resize(
         image,
         (f64::from(image.width()) * ratio).round().max(1.) as u32,
         (f64::from(image.height()) * ratio).round().max(1.) as u32,
         FilterType::Triangle,
-    )
+    ))
 }
 pub fn detection(image: &RgbImage) -> RgbImage {
     let w = image.width().div_ceil(32) * 32;
@@ -157,7 +158,7 @@ pub fn crop(image: &RgbImage, q: Quad) -> Result<(RgbImage, Quad)> {
     }
 }
 pub fn batch(
-    images: &[RgbImage],
+    images: &[&RgbImage],
     height: u32,
     fixed_width: Option<u32>,
 ) -> (Vec<i64>, Vec<f32>, Vec<u32>) {
@@ -176,7 +177,7 @@ pub fn batch(
     for (i, image) in images.iter().enumerate() {
         widths[i] = widths[i].min(width);
         let w = widths[i];
-        let resized = imageops::resize(image, w, height, FilterType::Triangle);
+        let resized = imageops::resize(*image, w, height, FilterType::Triangle);
         let src = tensor(&resized, false);
         for c in 0..3 {
             for y in 0..height as usize {

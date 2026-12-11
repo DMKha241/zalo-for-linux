@@ -1,46 +1,66 @@
 pub mod container;
 pub mod key;
 use aes_gcm::{
-    aead::{AeadInOut, KeyInit, Nonce, Tag},
+    aead::{AeadInOut, KeyInit, Nonce},
     Aes256Gcm,
 };
 use anyhow::{Context, Result};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{fs, io::Read, path::Path};
+use std::{fs, io::Read, os::unix::fs::FileExt, path::Path};
 use zeroize::Zeroizing;
 
 pub struct Vault {
-    bytes: Vec<u8>,
+    file: fs::File,
+    header: Vec<u8>,
     index: container::Container,
     prk: Zeroizing<[u8; 32]>,
 }
 impl Vault {
-    pub fn load(binary_dir: &Path) -> Result<Self> {
+    /// Opens the vault header and derives the key; model bodies are read by
+    /// [`Vault::decrypt`] on demand, so an idle process holds no model bytes.
+    pub fn open(binary_dir: &Path) -> Result<Self> {
         let seed = read_key(binary_dir, "seed_key")?;
         let text_digest = read_key(binary_dir, "text_digest_key")?;
-        let bytes = read_limited(&binary_dir.join("zocr/models.zmdl"), 268_435_456)
+        let path = binary_dir.join("zocr/models.zmdl");
+        let file = fs::File::open(&path)
             .context("model vault not found: zocr/models.zmdl alongside binary")?;
-        let index = container::Container::parse(&bytes)?;
+        let total = file.metadata()?.len();
+        anyhow::ensure!(total <= 268_435_456, "model vault exceeds 256 MiB");
+        anyhow::ensure!(total >= 140, "model vault entry table is truncated");
+        let mut header = vec![0u8; 140];
+        file.read_exact_at(&mut header, 0)?;
+        let index = container::Container::parse_with_total(&header, total as usize)?;
         let prk = hmac_sha256(&index.salt, &[&*seed, &*text_digest]);
-        Ok(Self { bytes, index, prk })
+        Ok(Self {
+            file,
+            header,
+            index,
+            prk,
+        })
     }
+
     pub fn decrypt(&self, id: usize) -> Result<Zeroizing<Vec<u8>>> {
         let entry = self.index.entries.get(id).context("unknown model id")?;
         let key = hmac_sha256(&*self.prk, &[b"zocr-model-v1", &[id as u8, 1]]);
-        let ciphertext = &self.bytes[entry.range.clone()];
+        let mut ciphertext = Zeroizing::new(vec![0u8; entry.range.len()]);
+        self.file
+            .read_exact_at(&mut ciphertext, entry.range.start as u64)
+            .context("model vault is shorter than its entry table")?;
         let split = ciphertext.len() - 16;
-        let mut data = Zeroizing::new(ciphertext[..split].to_vec());
+        // Move the ciphertext buffer into the plaintext buffer instead of
+        // copying the whole model; only the 16-byte tag is detached.
+        let tag: [u8; 16] =
+            <[u8; 16]>::try_from(&ciphertext[split..]).context("invalid AES-GCM tag length")?;
+        ciphertext.truncate(split);
+        let mut data = ciphertext;
         let cipher = Aes256Gcm::new_from_slice(&*key)
             .map_err(|_| anyhow::anyhow!("invalid AES-256-GCM key length"))?;
         // Authenticate the complete header/index and the trailing 16-byte tag.
-        let aad = &self.bytes[..24 + 29 * self.index.entries.len()];
+        let aad = &self.header[..24 + 29 * self.index.entries.len()];
         let nonce: &Nonce<Aes256Gcm> = (&entry.nonce).into();
-        let tag: &Tag<Aes256Gcm> = (&ciphertext[split..])
-            .try_into()
-            .context("invalid AES-GCM tag length")?;
         cipher
-            .decrypt_inout_detached(nonce, aad, data.as_mut_slice().into(), tag)
+            .decrypt_inout_detached(nonce, aad, data.as_mut_slice().into(), &tag.into())
             .map_err(|_| anyhow::anyhow!("authentication verification failed for entry {id}"))?;
         Ok(data)
     }
@@ -80,4 +100,23 @@ fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
         path.display()
     );
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_reads_bundled_vault_header_and_decrypts_entries() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../app/native/ocr");
+        if !dir.join("zocr/models.zmdl").is_file() {
+            eprintln!("skipping: bundled OCR assets absent");
+            return;
+        }
+        let vault = Vault::open(&dir).expect("opens a header-only read");
+        vault.decrypt(0).expect("first model decrypts");
+        vault.decrypt(1).expect("recognizer model decrypts");
+        vault.decrypt(2).expect("dictionary decrypts");
+        vault.decrypt(3).expect("classifier model decrypts");
+    }
 }

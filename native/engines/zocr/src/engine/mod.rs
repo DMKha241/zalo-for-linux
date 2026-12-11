@@ -12,100 +12,49 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use image::{imageops, RgbImage};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc, time::Instant};
-struct Models {
-    detector: Session,
-    recognizer: Session,
-    classifier: Session,
-    dictionary: Vec<String>,
-}
+use std::{path::Path, sync::Arc, time::Instant};
 pub struct Engine {
     cfg: Config,
     cpu: Cpu,
-    dir: PathBuf,
     runtime: Arc<Runtime>,
-    models: Option<Models>,
-    last_active: Instant,
+    vault: Vault,
 }
 impl Engine {
-    pub fn new(dir: PathBuf, cfg: Config, cpu: Cpu) -> Result<Self> {
-        let runtime = Runtime::load(&dir)?;
-        // Validate key and container at startup; decrypted models load on demand.
-        let _vault = Vault::load(&dir)?;
+    pub fn new(dir: &Path, cfg: Config, cpu: Cpu) -> Result<Self> {
+        let runtime = Runtime::load(dir)?;
+        let vault = Vault::open(dir)?;
         Ok(Self {
             cfg,
             cpu,
-            dir,
             runtime,
-            models: None,
-            last_active: Instant::now(),
+            vault,
         })
     }
-    pub fn runtime(&self) -> Arc<Runtime> {
-        self.runtime.clone()
+    /// Loads exactly the one model a stage needs. The session is dropped at the
+    /// end of the stage, so no model stays resident between requests.
+    fn session(&self, id: usize, label: &str) -> Result<Session> {
+        let model = self.vault.decrypt(id)?;
+        self.runtime.session(&model, &self.cfg, label)
     }
-    fn load(&mut self) -> Result<f64> {
-        if self.models.is_some() {
-            return Ok(0.);
-        }
-        let start = Instant::now();
-        let vault = Vault::load(&self.dir)?;
-        let dictionary = {
-            let bytes = vault.decrypt(2)?;
-            let text = std::str::from_utf8(&bytes)
-                .context("dictionary is not valid UTF-8 (check key/nonce convention)")?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            let words: Vec<_> = text
-                .lines()
-                .map(|s| s.trim_end_matches('\r').to_string())
-                .collect();
-            ensure!(
-                !words.is_empty() && words.len() < 100_000 && words.iter().all(|s| !s.is_empty()),
-                "invalid dictionary labels"
-            );
-            words
-        };
-        let detector = {
-            let plaintext = vault.decrypt(0)?;
-            self.runtime.session(&plaintext, &self.cfg, "detector")?
-        };
-        let recognizer = {
-            let plaintext = vault.decrypt(1)?;
-            self.runtime.session(&plaintext, &self.cfg, "recognizer")?
-        };
-        let classifier = {
-            let plaintext = vault.decrypt(3)?;
-            self.runtime.session(&plaintext, &self.cfg, "classifier")?
-        };
-        self.models = Some(Models {
-            detector,
-            recognizer,
-            classifier,
-            dictionary,
-        });
-        Ok(start.elapsed().as_secs_f64() * 1000.)
+    fn dictionary(&self) -> Result<Vec<String>> {
+        let bytes = self.vault.decrypt(2)?;
+        let text = std::str::from_utf8(&bytes)
+            .context("dictionary is not valid UTF-8 (check key/nonce convention)")?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let words: Vec<_> = text
+            .lines()
+            .map(|s| s.trim_end_matches('\r').to_string())
+            .collect();
+        ensure!(
+            !words.is_empty() && words.len() < 100_000 && words.iter().all(|s| !s.is_empty()),
+            "invalid dictionary labels"
+        );
+        Ok(words)
     }
-    /// Drops the model sessions once idle for the configured TTL. Returns
-    /// whether anything was released.
-    pub fn release_idle(&mut self) -> bool {
-        if self.models.is_some()
-            && self
-                .cfg
-                .session_ttl
-                .is_some_and(|ttl| self.last_active.elapsed() >= ttl)
-        {
-            self.models = None;
-            eprintln!("[zocr-host] idle: released OCR model sessions");
-            return true;
-        }
-        false
-    }
-    pub fn recognize(&mut self, source: &RgbImage) -> Result<Value> {
+    pub fn recognize(&self, source: &RgbImage) -> Result<Value> {
         let started = Instant::now();
         let before = platform::resources();
-        let result = self.recognize_inner(source, before, started);
-        self.last_active = Instant::now();
-        result
+        self.recognize_inner(source, before, started)
     }
     #[allow(
         clippy::cast_precision_loss,
@@ -113,14 +62,15 @@ impl Engine {
         reason = "metrics/percent precision below 2^52 is irrelevant; single protocol pipeline, splitting hurts readability"
     )]
     fn recognize_inner(
-        &mut self,
+        &self,
         source: &RgbImage,
         before: platform::Resources,
         started: Instant,
     ) -> Result<Value> {
         ensure!(source.width() > 0 && source.height() > 0, "empty image");
-        let init_ms = self.load()?;
-        let models = self.models.as_mut().unwrap();
+        let init_started = Instant::now();
+        let mut detector = self.session(0, "detector")?;
+        let init_ms = init_started.elapsed().as_secs_f64() * 1000.;
         let source_width = source.width();
         let source_height = source.height();
         let mut stages = json!({});
@@ -129,8 +79,8 @@ impl Engine {
         stages["capResizeMicros"] = json!(t.elapsed().as_micros());
         let det_started = Instant::now();
         let t = Instant::now();
-        let expected = models.detector.input_shape();
-        let aligned = pixels::detection(&capped);
+        let expected = detector.input_shape();
+        let aligned = pixels::detection(capped.as_ref());
         let width = if expected[3] > 0 {
             expected[3] as u32
         } else {
@@ -144,40 +94,62 @@ impl Engine {
         let resized = if aligned.width() == width && aligned.height() == height {
             aligned
         } else {
-            imageops::resize(&capped, width, height, imageops::FilterType::Triangle)
+            imageops::resize(
+                capped.as_ref(),
+                width,
+                height,
+                imageops::FilterType::Triangle,
+            )
         };
         stages["detResizeMicros"] = json!(t.elapsed().as_micros());
         let t = Instant::now();
         let input = pixels::tensor(&resized, true);
         stages["detNormalizeMicros"] = json!(t.elapsed().as_micros());
         let t = Instant::now();
-        let map = models.detector.run(
-            &[
-                1,
-                3,
-                i64::from(resized.height()),
-                i64::from(resized.width()),
-            ],
-            &input,
-        )?;
-        stages["detInferMicros"] = json!(t.elapsed().as_micros());
-        ensure!(
-            map.shape.len() == 4
-                && map.shape[0] == 1
-                && map.shape[1] == 1
-                && map.shape[2] > 0
-                && map.shape[3] > 0,
-            "detector expected [1,1,H,W] output"
-        );
-        let t = Instant::now();
-        let detected = detection::postprocess(
-            &map.data,
-            map.shape[3] as usize,
-            map.shape[2] as usize,
-            source_width,
-            source_height,
-        )?;
-        stages["detPostprocessMicros"] = json!(t.elapsed().as_micros());
+        let (det_infer_us, det_post_us, detected) = {
+            let mut infer_us = 0;
+            let mut post_us = 0;
+            let detected = detector.run_with(
+                &[
+                    1,
+                    3,
+                    i64::from(resized.height()),
+                    i64::from(resized.width()),
+                ],
+                &input,
+                None,
+                |shape, data| {
+                    infer_us = t.elapsed().as_micros();
+                    ensure!(
+                        shape.len() == 4
+                            && shape[0] == 1
+                            && shape[1] == 1
+                            && shape[2] > 0
+                            && shape[3] > 0,
+                        "detector expected [1,1,H,W] output"
+                    );
+                    let t = Instant::now();
+                    let detected = detection::postprocess(
+                        data,
+                        shape[3] as usize,
+                        shape[2] as usize,
+                        source_width,
+                        source_height,
+                    )?;
+                    post_us = t.elapsed().as_micros();
+                    Ok(detected)
+                },
+            )?;
+            (infer_us, post_us, detected)
+        };
+        stages["detInferMicros"] = json!(det_infer_us);
+        stages["detPostprocessMicros"] = json!(det_post_us);
+        // The detector stage is over: release its session and every input copy
+        // before the recognizer model is loaded.
+        drop(detector);
+        drop(input);
+        drop(resized);
+        drop(capped);
         let detection_ms = det_started.elapsed().as_secs_f64() * 1000.;
         let t = Instant::now();
         let cropped = detected
@@ -190,7 +162,8 @@ impl Engine {
         let mut flips = vec![false; crops.len()];
         if self.cfg.orientation && !crops.is_empty() {
             let probe = crops.len().min(self.cfg.orientation_probe);
-            let expected = models.classifier.input_shape();
+            let mut classifier = self.session(3, "classifier")?;
+            let expected = classifier.input_shape();
             ensure!(
                 expected[0] < 0 || expected[0] == 1,
                 "classifier must support batch size 1"
@@ -206,9 +179,9 @@ impl Engine {
                 80
             };
             for i in 0..probe {
-                let (shape, data, _) =
-                    pixels::batch(std::slice::from_ref(&crops[i]), height, Some(width));
-                let output = models.classifier.run(&shape, &data)?;
+                let one = [&crops[i]];
+                let (shape, data, _) = pixels::batch(&one, height, Some(width));
+                let output = classifier.run(&shape, &data)?;
                 ensure!(
                     output.shape == [1, 2] && output.data.len() == 2,
                     "classifier expected [N,2] output"
@@ -242,59 +215,81 @@ impl Engine {
         let mut pre_us = 0;
         let mut infer_us = 0;
         let mut decode_us = 0;
-        let expected = models.recognizer.input_shape();
-        let fixed_batch = if expected[0] > 0 {
-            Some(expected[0] as usize)
-        } else {
+        // An image with no detected lines never pays for the recognizer model.
+        let mut recognizer = if crops.is_empty() {
             None
+        } else {
+            Some(self.session(1, "recognizer")?)
         };
+        let dictionary = if crops.is_empty() {
+            Vec::new()
+        } else {
+            self.dictionary()?
+        };
+        let (fixed_batch, fixed_width) = recognizer.as_ref().map_or((None, None), |r| {
+            let expected = r.input_shape();
+            (
+                (expected[0] > 0).then(|| expected[0] as usize),
+                (expected[3] > 0).then(|| expected[3] as u32),
+            )
+        });
         let batch_size = fixed_batch.unwrap_or(8);
         ensure!(batch_size <= 16, "recognizer fixed batch size exceeds 16");
-        let fixed_width = if expected[3] > 0 {
-            Some(expected[3] as u32)
-        } else {
-            None
-        };
         for indices in order.chunks(batch_size) {
             let t = Instant::now();
-            let mut images: Vec<_> = indices.iter().map(|&i| crops[i].clone()).collect();
+            let mut images: Vec<&RgbImage> = indices.iter().map(|&i| &crops[i]).collect();
             if let Some(n) = fixed_batch {
                 while images.len() < n {
-                    images.push(images.last().unwrap().clone());
+                    let last = *images.last().expect("batch is never empty");
+                    images.push(last);
                 }
             }
             let (shape, data, widths) = pixels::batch(&images, 48, fixed_width);
             pre_us += t.elapsed().as_micros();
             let t = Instant::now();
-            let output = models.recognizer.run_recognition(&shape, &data, &widths)?;
-            infer_us += t.elapsed().as_micros();
-            let t = Instant::now();
+            let recognizer = recognizer.as_mut().expect("crops imply recognizer");
+            let has_segments = recognizer.has_segments();
             let batch = images.len();
-            if models.recognizer.has_segments() {
-                ensure!(
-                    output.shape
-                        == [
-                            i64::try_from(batch).expect("batch size is capped at 16"),
-                            shape[3] / 8,
-                            i64::try_from(models.dictionary.len() + 1)
-                                .expect("dictionary size is validated at load")
-                        ],
-                    "seg recognizer expected [N,W/8,dictionary+blank] output"
-                );
-            }
-            let items = ctc::decode_batch(
-                &output.data,
-                &output.shape,
-                batch,
-                &widths,
-                shape[3] as u32,
-                &models.dictionary,
-            )?;
+            let (run_us, decode_took, items) = {
+                let mut run_us = 0;
+                let mut decode_took = 0;
+                let items =
+                    recognizer.run_with(&shape, &data, Some(&widths), |out_shape, out_data| {
+                        run_us = t.elapsed().as_micros();
+                        let t = Instant::now();
+                        if has_segments {
+                            ensure!(
+                                out_shape
+                                    == [
+                                        i64::try_from(batch).expect("batch size is capped at 16"),
+                                        shape[3] / 8,
+                                        i64::try_from(dictionary.len() + 1)
+                                            .expect("dictionary size is validated at load")
+                                    ],
+                                "seg recognizer expected [N,W/8,dictionary+blank] output"
+                            );
+                        }
+                        let items = ctc::decode_batch(
+                            out_data,
+                            out_shape,
+                            batch,
+                            &widths,
+                            shape[3] as u32,
+                            &dictionary,
+                        )?;
+                        decode_took = t.elapsed().as_micros();
+                        Ok(items)
+                    })?;
+                (run_us, decode_took, items)
+            };
+            infer_us += run_us;
+            decode_us += decode_took;
             for (&index, item) in indices.iter().zip(items) {
                 decoded[index] = Some(item);
             }
-            decode_us += t.elapsed().as_micros();
         }
+        drop(recognizer);
+        drop(dictionary);
         stages["recPreprocessMicros"] = json!(pre_us);
         stages["recInferMicros"] = json!(infer_us);
         stages["recDecodeMicros"] = json!(decode_us);

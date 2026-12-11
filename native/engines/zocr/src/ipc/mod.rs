@@ -2,12 +2,12 @@ mod handshake;
 pub mod protocol;
 pub mod schema;
 mod unix_socket;
-use crate::{config::Config, engine::Engine, image};
+use crate::{config::Config, worker};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::{
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -23,6 +23,15 @@ fn reply_generation(writer: &mut impl Write, generation: u64, value: &Value) -> 
     let mut payload = generation.to_le_bytes().to_vec();
     payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     payload.extend_from_slice(&bytes);
+    protocol::write_reply(writer, protocol::OK, &payload)?;
+    Ok(())
+}
+/// Frames an already-serialized JSON response without re-parsing it.
+pub fn reply_raw(writer: &mut impl Write, value: &[u8]) -> Result<()> {
+    let mut payload = Vec::with_capacity(value.len() + 12);
+    payload.extend_from_slice(&0u64.to_le_bytes());
+    payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    payload.extend_from_slice(value);
     protocol::write_reply(writer, protocol::OK, &payload)?;
     Ok(())
 }
@@ -53,9 +62,11 @@ impl Read for Stdin {
                 &stdin_fd,
                 rustix::event::PollFlags::IN,
             )];
+            // Idle wakeups: one per second is enough to notice the stop flag;
+            // data still wakes poll immediately.
             let timeout = rustix::time::Timespec {
-                tv_sec: 0,
-                tv_nsec: 50_000_000,
+                tv_sec: 1,
+                tv_nsec: 0,
             };
             match rustix::event::poll(&mut fds, Some(&timeout)) {
                 Ok(0) | Err(rustix::io::Errno::INTR) => continue,
@@ -71,10 +82,10 @@ impl Read for Stdin {
     }
 }
 pub fn run(
-    engine: &Arc<Mutex<Engine>>,
     cfg: &Config,
     stop: &Arc<AtomicBool>,
     socket_directory: &Path,
+    worker_dir: &Path,
 ) -> Result<()> {
     let mut stdin = Stdin {
         stop: Arc::clone(stop),
@@ -100,12 +111,12 @@ pub fn run(
                         bail!("pipe is already open");
                     }
                     let socket = SocketServer::start(
-                        Arc::clone(engine),
                         (*cfg).clone(),
                         Arc::clone(stop),
                         socket_directory,
                         token,
                         output.clone(),
+                        worker_dir.to_path_buf(),
                     )?;
                     let mut payload = protocol::string_payload(&socket.path.to_string_lossy());
                     payload.extend_from_slice(&std::process::id().to_le_bytes());
@@ -134,21 +145,24 @@ pub fn run(
                 event(&output, 4, 0, "")?;
             }
             protocol::PATH_REQUEST => {
-                let value = (|| -> Result<Value> {
-                    let path = PathBuf::from(protocol::image_path(&frame.payload)?);
-                    let (image, timings) = image::read_profiled(&path)?;
-                    let mut value = engine
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("engine mutex poisoned"))?
-                        .recognize(&image)?;
-                    input_profile(&mut value, cfg.benchmark_profile, &timings);
-                    Ok(value)
-                })()
-                .unwrap_or_else(|error| json!({"ok":false,"error":format!("{error:#}")}));
+                let result = (|| -> Result<Vec<u8>> {
+                    protocol::image_request(&frame.payload)?;
+                    let mut body = Vec::with_capacity(frame.payload.len() + 1);
+                    body.push(worker::MODE_PATH);
+                    body.extend_from_slice(&frame.payload);
+                    worker::request(worker_dir, &body)
+                })();
                 let mut writer = output
                     .lock()
                     .map_err(|_| anyhow::anyhow!("stdout mutex poisoned"))?;
-                reply(&mut *writer, protocol::OK, &value)?;
+                match result {
+                    Ok(value) => reply_raw(&mut *writer, &value)?,
+                    Err(error) => reply(
+                        &mut *writer,
+                        protocol::OK,
+                        &json!({"ok":false,"error":format!("{error:#}")}),
+                    )?,
+                }
             }
             _ => bail!("unsupported command type {}", frame.kind),
         }
@@ -157,7 +171,11 @@ pub fn run(
     Ok(())
 }
 
-pub(crate) fn input_profile(value: &mut Value, enabled: bool, timings: &image::InputTimings) {
+pub(crate) fn input_profile(
+    value: &mut Value,
+    enabled: bool,
+    timings: &crate::image::InputTimings,
+) {
     if !enabled {
         return;
     }

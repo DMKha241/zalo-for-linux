@@ -1,4 +1,3 @@
-use crate::engine::Engine;
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,7 +6,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -108,24 +106,6 @@ pub fn lifecycle() -> Result<Arc<AtomicBool>> {
         stop.store(true, Ordering::Relaxed);
     }
     Ok(stop)
-}
-pub fn maintenance(
-    engine: Arc<std::sync::Mutex<Engine>>,
-    stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    let runtime = engine
-        .lock()
-        .expect("engine mutex poisoned at startup")
-        .runtime();
-    std::thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
-            let _ = engine
-                .try_lock()
-                .is_ok_and(|mut engine| engine.release_idle());
-        }
-        runtime.cancel_active();
-    })
 }
 #[derive(Clone, Copy)]
 pub struct Resources {

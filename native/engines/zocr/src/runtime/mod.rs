@@ -9,20 +9,19 @@ use ort::{
     logging::LogLevel,
     session::{
         builder::{GraphOptimizationLevel, SessionBuilder},
-        NoSelectedOutputs, RunOptions, Session as OrtSession,
+        Session as OrtSession,
     },
     value::{Outlet, Shape, Tensor as OrtTensor, TensorElementType, TensorRef, ValueType},
 };
 use std::{
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, OnceLock},
 };
 
 // `ort` allows exactly one environment per process; keep it alive for the whole
-// process and hand out clones, so repeated `Runtime::load` calls stay cheap.
+// process and hand out clones. It is created on the first session, not at host
+// startup: prewarm only needs the handshake, and an idle host then holds no ONNX
+// Runtime pages (measured ~16 MiB PSS saved).
 static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 fn environment(path: &Path) -> Result<Environment> {
@@ -56,38 +55,22 @@ fn input_dims(outlet: &Outlet, rank: usize, ty: TensorElementType) -> Result<Vec
 }
 
 pub struct Runtime {
-    env: Environment,
-    active_runs: Mutex<Vec<Arc<RunOptions<NoSelectedOutputs>>>>,
-    cancelled: AtomicBool,
+    library: std::path::PathBuf,
 }
 
 impl Runtime {
     pub fn load(dir: &Path) -> Result<Arc<Self>> {
-        let path = dir.join("libonnxruntime.so");
+        let library = dir.join("libonnxruntime.so");
         ensure!(
-            path.is_file(),
+            library.is_file(),
             "libonnxruntime.so not found alongside binary"
         );
-        let env = environment(&path)?;
-        Ok(Arc::new(Self {
-            env,
-            active_runs: Mutex::new(Vec::new()),
-            cancelled: AtomicBool::new(false),
-        }))
-    }
-
-    pub fn cancel_active(&self) {
-        if let Ok(runs) = self.active_runs.lock() {
-            self.cancelled.store(true, Ordering::Relaxed);
-            for options in runs.iter() {
-                let _ = options.terminate();
-            }
-        }
+        Ok(Arc::new(Self { library }))
     }
 
     pub fn session(self: &Arc<Self>, model: &[u8], cfg: &Config, label: &str) -> Result<Session> {
-        let mut builder =
-            OrtSession::builder(&self.env).context("unable to create session builder")?;
+        let env = environment(&self.library)?;
+        let mut builder = OrtSession::builder(&env).context("unable to create session builder")?;
         builder = step(builder.with_intra_threads(cfg.parallel_budget))?;
         builder = step(builder.with_inter_threads(1))?;
         builder = step(builder.with_parallel_execution(false))?;
@@ -127,7 +110,6 @@ impl Runtime {
         };
         Ok(Session {
             inner: session,
-            runtime: self.clone(),
             input_shape,
             segment_input,
             profiling: cfg.profile_dir.is_some(),
@@ -135,22 +117,8 @@ impl Runtime {
     }
 }
 
-struct RunGuard {
-    runtime: Arc<Runtime>,
-    options: Arc<RunOptions<NoSelectedOutputs>>,
-}
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        if let Ok(mut runs) = self.runtime.active_runs.lock() {
-            runs.retain(|entry| !Arc::ptr_eq(entry, &self.options));
-        }
-    }
-}
-
 pub struct Session {
     inner: OrtSession,
-    runtime: Arc<Runtime>,
     input_shape: Vec<i64>,
     segment_input: Option<(String, Vec<i64>)>,
     profiling: bool,
@@ -166,28 +134,42 @@ impl Session {
     }
 
     pub fn run(&mut self, shape: &[i64], data: &[f32]) -> Result<Tensor> {
-        self.run_with_widths(shape, data, None)
+        self.run_with(shape, data, None, |shape, data| {
+            Ok(Tensor {
+                shape: shape.to_vec(),
+                data: data.to_vec(),
+            })
+        })
     }
 
+    #[cfg(test)]
     pub fn run_recognition(
         &mut self,
         shape: &[i64],
         data: &[f32],
         widths: &[u32],
     ) -> Result<Tensor> {
-        self.run_with_widths(shape, data, Some(widths))
+        self.run_with(shape, data, Some(widths), |shape, data| {
+            Ok(Tensor {
+                shape: shape.to_vec(),
+                data: data.to_vec(),
+            })
+        })
     }
 
+    /// Runs inference and hands ONNX Runtime's borrowed output to `finish`, so
+    /// callers decode straight from it instead of copying the tensor.
     #[allow(
         clippy::too_many_lines,
         reason = "single protocol pipeline, splitting hurts readability"
     )]
-    fn run_with_widths(
+    pub fn run_with<T>(
         &mut self,
         shape: &[i64],
         data: &[f32],
         widths: Option<&[u32]>,
-    ) -> Result<Tensor> {
+        finish: impl FnOnce(&[i64], &[f32]) -> Result<T>,
+    ) -> Result<T> {
         let count = shape
             .iter()
             .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
@@ -205,23 +187,6 @@ impl Session {
         );
         let image = TensorRef::from_array_view((Shape::new(shape.iter().copied()), data))
             .context("unable to create input tensor")?;
-        let options = Arc::new(RunOptions::new().context("unable to create run options")?);
-        {
-            let mut runs = self
-                .runtime
-                .active_runs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("run registry poisoned"))?;
-            ensure!(
-                !self.runtime.cancelled.load(Ordering::Relaxed),
-                "inference cancelled by shutdown"
-            );
-            runs.push(options.clone());
-        }
-        let _guard = RunGuard {
-            runtime: self.runtime.clone(),
-            options: options.clone(),
-        };
         let seg = if let Some((_, expected)) = &self.segment_input {
             let full_widths = vec![shape[3] as u32; shape[0] as usize];
             let (segment_shape, values) = segments::build(shape, widths.unwrap_or(&full_widths))?;
@@ -240,27 +205,23 @@ impl Session {
             None
         };
         let outputs = if let Some(seg) = seg {
-            self.inner
-                .run_with_options([image.into(), seg.into()], &options)?
+            self.inner.run([image.into(), seg.into()])?
         } else {
-            self.inner.run_with_options([image.into()], &options)?
+            self.inner.run([image.into()])?
         };
-        let (shape, data) = outputs[0]
+        let (out_shape, out_data) = outputs[0]
             .try_extract_tensor::<f32>()
             .context("expected float32 output")?;
-        ensure!(shape.len() <= 8, "output tensor rank exceeds limit");
+        ensure!(out_shape.len() <= 8, "output tensor rank exceeds limit");
         ensure!(
-            !data.is_empty() && data.len() <= 134_217_728,
+            !out_data.is_empty() && out_data.len() <= 134_217_728,
             "output tensor size exceeds limit or is empty"
         );
         ensure!(
-            data.iter().all(|n| n.is_finite()),
+            out_data.iter().all(|n| n.is_finite()),
             "non-finite model output"
         );
-        Ok(Tensor {
-            shape: shape.to_vec(),
-            data: data.to_vec(),
-        })
+        finish(out_shape, out_data)
     }
 }
 
@@ -298,7 +259,6 @@ mod tests {
             det_min: 0.741,
             rec_min: 0.84,
             rec_keep: 0.925,
-            session_ttl: None,
             affinity: "auto".into(),
             profile_dir: None,
             benchmark_resources: false,
@@ -314,14 +274,15 @@ mod tests {
             return;
         }
         let runtime = Runtime::load(&dir).expect("loads bundled libonnxruntime.so");
-        let info = ort::info();
-        eprintln!("ONNX Runtime build: {info}");
-        assert!(!info.trim().is_empty(), "empty ONNX Runtime build info");
-        let vault = Vault::load(&dir).expect("vault");
+        let vault = Vault::open(&dir).expect("vault");
         let model = vault.decrypt(1).expect("recognizer model");
         let mut session = runtime
             .session(&model, &test_config(), "recognizer")
             .expect("recognizer session");
+        // The dylib loads on the first session; query it only afterwards.
+        let info = ort::info();
+        eprintln!("ONNX Runtime build: {info}");
+        assert!(!info.trim().is_empty(), "empty ONNX Runtime build info");
         let dims = session.input_shape().to_vec();
         let batch = if dims[0] > 0 { dims[0] } else { 1 };
         let width = if dims[3] > 0 { dims[3] } else { 256 };
