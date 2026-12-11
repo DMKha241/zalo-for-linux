@@ -1,13 +1,40 @@
-// @ts-nocheck
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 
 const ZALO_PAGE_PATTERN = /\/pc-dist\/(index|child|login|compact-app)\.html(?:[?#]|$)/;
-const registrations = new WeakMap();
+interface LanguagePageWindow {
+    isDestroyed(): boolean;
+    webContents: {
+        getURL(): string;
+        executeJavaScript(script: string, userGesture?: boolean): Promise<unknown>;
+        on(event: string, listener: () => void): unknown;
+        once(event: string, listener: () => void): unknown;
+        removeListener(event: string, listener: () => void): unknown;
+    };
+}
 
-let rendererScript;
+interface LanguageApp {
+    on(event: string, listener: (...args: never[]) => void): unknown;
+    removeListener(event: string, listener: (...args: never[]) => void): unknown;
+}
+
+interface LanguageHandle {
+    inject: typeof inject;
+    isZaloPage: typeof isZaloPage;
+    dispose(): boolean;
+    readonly disposed: boolean;
+}
+
+interface LanguageRegistration {
+    publicHandle: LanguageHandle;
+    readonly disposed: boolean;
+}
+
+const registrations = new WeakMap<LanguageApp, LanguageRegistration>();
+
+let rendererScript: string | undefined;
 function getRendererScript() {
     if (rendererScript === undefined) {
         rendererScript = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
@@ -15,7 +42,7 @@ function getRendererScript() {
     return rendererScript;
 }
 
-function isZaloPage(win) {
+function isZaloPage(win: LanguagePageWindow | null | undefined) {
     try {
         return Boolean(
             win &&
@@ -29,7 +56,7 @@ function isZaloPage(win) {
     }
 }
 
-function inject(win, initialLocale = null) {
+function inject(win: LanguagePageWindow, initialLocale: 'vi' | 'en' | null = null) {
     if (!isZaloPage(win) || typeof win.webContents.executeJavaScript !== 'function') {
         return Promise.resolve(false);
     }
@@ -44,26 +71,35 @@ function inject(win, initialLocale = null) {
         return Promise.resolve(win.webContents.executeJavaScript(seed + getRendererScript(), true))
             .then(() => true)
             .catch((error) => {
-                console.error('[language-core] Cannot inject renderer bridge:', error.message);
+                console.error(
+                    '[language-core] Cannot inject renderer bridge:',
+                    (error as Error).message,
+                );
                 return false;
             });
     } catch (error) {
-        console.error('[language-core] Cannot inject renderer bridge:', error.message);
+        console.error('[language-core] Cannot inject renderer bridge:', (error as Error).message);
         return Promise.resolve(false);
     }
 }
 
-function register({ app, getInitialLocale } = {}) {
+function register({
+    app,
+    getInitialLocale,
+}: {
+    app: LanguageApp;
+    getInitialLocale?: () => 'vi' | 'en' | null;
+}) {
     if (!app || typeof app.on !== 'function') {
         throw new TypeError('Language Core requires Electron app lifecycle events.');
     }
     var existing = registrations.get(app);
     if (existing && !existing.disposed) return existing.publicHandle;
 
-    var listeners = new Set();
+    var listeners = new Set<() => void>();
     var disposed = false;
 
-    function onWindowCreated(_event, win) {
+    function onWindowCreated(_event: unknown, win: LanguagePageWindow) {
         if (!win || !win.webContents || typeof win.webContents.on !== 'function') return;
         var webContents = win.webContents;
         var onDomReady = () => {
@@ -72,7 +108,10 @@ function register({ app, getInitialLocale } = {}) {
             try {
                 if (typeof getInitialLocale === 'function') initialLocale = getInitialLocale();
             } catch (error) {
-                console.warn('[language-core] Cannot read Main locale snapshot:', error.message);
+                console.warn(
+                    '[language-core] Cannot read Main locale snapshot:',
+                    (error as Error).message,
+                );
             }
             inject(win, initialLocale);
         };
@@ -105,7 +144,7 @@ function register({ app, getInitialLocale } = {}) {
 
     app.on('browser-window-created', onWindowCreated);
     app.on('before-quit', dispose);
-    var publicHandle = Object.freeze({
+    var publicHandle: LanguageHandle = Object.freeze({
         inject,
         isZaloPage,
         dispose,

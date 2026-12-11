@@ -260,3 +260,60 @@ describe('Keep recalled messages setting', () => {
         assert.equal(store.read().keepRecalled, false);
     });
 });
+
+describe('Recalled messages main script loading', () => {
+    it('builds the page script only while the feature is enabled', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zalo-recalled-lazy-'));
+        const reads = [];
+        const originalRead = fs.readFileSync;
+        fs.readFileSync = (file, ...args) => {
+            reads.push(String(file));
+            return originalRead(file, ...args);
+        };
+        try {
+            const app = { getPath: () => dir, on() {} };
+            const ipcMain = { handle() {} };
+            const windows = [];
+            const BrowserWindow = { getAllWindows: () => windows };
+            const plugin = require('../plugins/recalled-messages');
+            const handle = plugin.register({
+                app,
+                ipcMain,
+                BrowserWindow,
+                advancedSettings: { assertSender() {} },
+            });
+
+            const scriptReads = () =>
+                reads.filter((file) => /recalled-messages[/\\](?:log|renderer)\.js$/.test(file));
+            assert.equal(scriptReads().length, 0, 'off by default: no page script');
+
+            const executed = [];
+            windows.push({
+                webContents: {
+                    isDestroyed: () => false,
+                    getURL: () => 'file:///app/pc-dist/index.html',
+                    executeJavaScript: (source) => {
+                        executed.push(source);
+                        return Promise.resolve();
+                    },
+                    session: { flushStorageData() {} },
+                },
+            });
+
+            handle.setKeepRecalled(true);
+            assert.equal(scriptReads().length, 2, 'enabling reads log.js and renderer.js');
+            assert.match(executed[0], /window\.__zaloLinuxRecalledMessages/);
+            assert.match(executed[0], /__zaloLinuxRecalled/);
+
+            handle.setKeepRecalled(false);
+            assert.match(executed[1], /removeItem/);
+            assert.equal(scriptReads().length, 2, 'disabling does not rebuild the script');
+
+            handle.setKeepRecalled(true);
+            assert.equal(scriptReads().length, 4, 're-enabling rebuilds after release');
+        } finally {
+            fs.readFileSync = originalRead;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});

@@ -1,11 +1,16 @@
-// @ts-nocheck
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
-const RENDERER_SCRIPT = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
+let rendererScript: string | null = null;
+function getRendererScript(): string {
+    if (rendererScript === null) {
+        rendererScript = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
+    }
+    return rendererScript ?? '';
+}
 
 const ASSETS_BY_TYPE = {
     index: {
@@ -40,7 +45,7 @@ function isFlatpak() {
     return Boolean(process.env.FLATPAK_ID || fs.existsSync('/.flatpak-info'));
 }
 
-function resolveZaDarkDir(appDir) {
+function resolveZaDarkDir(appDir: string | null | undefined): string | null {
     // 1. Explicit override for testing or custom environments
     if (process.env.ZADARK_DIR && fs.existsSync(process.env.ZADARK_DIR)) {
         return process.env.ZADARK_DIR;
@@ -66,18 +71,18 @@ function resolveZaDarkDir(appDir) {
     return null;
 }
 
-function isZaDarkInstalled(appDir) {
+function isZaDarkInstalled(appDir: string | null | undefined): boolean {
     return Boolean(resolveZaDarkDir(appDir));
 }
 
-function toBaseFileUrl(zadarkDir) {
+function toBaseFileUrl(zadarkDir: string): string {
     return pathToFileURL(path.resolve(zadarkDir)).href.replace(/\/+$/, '');
 }
 
 /**
  * Resolve ZaDark version metadata for `data-zadark-version` on `<html>`.
  */
-function resolveZaDarkVersion(zadarkDir, appDir) {
+function resolveZaDarkVersion(zadarkDir: string, appDir?: string): string {
     if (process.env.ZADARK_VERSION) {
         return process.env.ZADARK_VERSION;
     }
@@ -107,7 +112,7 @@ function resolveZaDarkVersion(zadarkDir, appDir) {
  * Rewrite relative CSS asset URLs (e.g. `../fonts/`) to absolute `file://` URLs
  * rooted at `zadarkDir`, so `insertCSS` does not resolve them against `pc-dist/`.
  */
-function rewriteZaDarkCssPaths(cssContent, zadarkDir) {
+function rewriteZaDarkCssPaths(cssContent: string, zadarkDir: string): string {
     const baseUrl = toBaseFileUrl(zadarkDir);
     return cssContent.replace(/\.\.\/(fonts|images)\//g, `${baseUrl}/$1/`);
 }
@@ -118,7 +123,7 @@ function rewriteZaDarkCssPaths(cssContent, zadarkDir) {
  * 2. Browser asset literals (`'zadark/css/...'`, `'zadark/images/...'`, etc.) -> `file://` URLs.
  * Leaves non-asset keys such as `'zadark/reaction-recent-emojis'` untouched.
  */
-function rewriteZaDarkScriptPaths(scriptContent, zadarkDir) {
+function rewriteZaDarkScriptPaths(scriptContent: string, zadarkDir: string): string {
     const fsPrefix = path.resolve(zadarkDir).replace(/\\/g, '/').replace(/\/+$/, '');
     const fileUrlPrefix = toBaseFileUrl(zadarkDir);
 
@@ -133,7 +138,31 @@ function rewriteZaDarkScriptPaths(scriptContent, zadarkDir) {
     );
 }
 
-function resolveWindowType(url) {
+type ZaDarkWindowType = 'index' | 'popup' | 'znotification';
+
+interface ZaDarkApp {
+    on(
+        event: 'browser-window-created',
+        listener: (event: unknown, win: ZaDarkWindow) => void,
+    ): unknown;
+}
+
+interface ZaDarkWindow {
+    isDestroyed(): boolean;
+    webContents: {
+        insertCSS(css: string): Promise<unknown>;
+        executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+        on(event: string, listener: () => void): unknown;
+        getURL(): string;
+    };
+}
+
+interface InjectZaDarkOptions {
+    zadarkVersion?: string;
+    appDir?: string;
+}
+
+function resolveWindowType(url: unknown): ZaDarkWindowType | null {
     if (typeof url !== 'string') return null;
     if (url.includes('/pc-dist/index.html')) return 'index';
     if (url.includes('/pc-dist/popup-viewer.html')) return 'popup';
@@ -141,7 +170,12 @@ function resolveWindowType(url) {
     return null;
 }
 
-async function injectZaDarkAssets(win, zadarkDir, type = 'index', options = {}) {
+async function injectZaDarkAssets(
+    win: ZaDarkWindow,
+    zadarkDir: string,
+    type: ZaDarkWindowType = 'index',
+    options: InjectZaDarkOptions = {},
+) {
     if (!win || win.isDestroyed() || !zadarkDir) return false;
 
     const assetBundle = ASSETS_BY_TYPE[type] || ASSETS_BY_TYPE.index;
@@ -161,7 +195,7 @@ async function injectZaDarkAssets(win, zadarkDir, type = 'index', options = {}) 
             const cssContent = rewriteZaDarkCssPaths(rawCss, zadarkDir);
             await win.webContents.insertCSS(cssContent);
         } catch (e) {
-            console.warn(`[ZaDark Plugin] Could not insert CSS ${relCss}:`, e.message);
+            console.warn(`[ZaDark Plugin] Could not insert CSS ${relCss}:`, (e as Error).message);
         }
     }
 
@@ -179,7 +213,7 @@ async function injectZaDarkAssets(win, zadarkDir, type = 'index', options = {}) 
             true,
         );
     } catch (e) {
-        console.warn('[ZaDark Plugin] Could not add body classes:', e.message);
+        console.warn('[ZaDark Plugin] Could not add body classes:', (e as Error).message);
     }
 
     // 3. Execute JS scripts sequentially in main world with rewritten asset paths
@@ -193,14 +227,25 @@ async function injectZaDarkAssets(win, zadarkDir, type = 'index', options = {}) 
             const scriptContent = rewriteZaDarkScriptPaths(rawScript, zadarkDir);
             await win.webContents.executeJavaScript(scriptContent, true);
         } catch (e) {
-            console.warn(`[ZaDark Plugin] Could not execute script ${relScript}:`, e.message);
+            console.warn(
+                `[ZaDark Plugin] Could not execute script ${relScript}:`,
+                (e as Error).message,
+            );
         }
     }
 
     return true;
 }
 
-function register({ app, ipcMain: _ipcMain, appDir }) {
+function register({
+    app,
+    ipcMain: _ipcMain,
+    appDir,
+}: {
+    app: ZaDarkApp;
+    ipcMain?: unknown;
+    appDir: string;
+}) {
     const zadarkDir = resolveZaDarkDir(appDir);
     if (!zadarkDir) {
         return;
@@ -218,7 +263,7 @@ function register({ app, ipcMain: _ipcMain, appDir }) {
         }
     }
 
-    app.on('browser-window-created', (_event, win) => {
+    app.on('browser-window-created', (_event: unknown, win: ZaDarkWindow) => {
         const inFlight = new WeakSet();
 
         win.webContents.on('dom-ready', async () => {
@@ -261,7 +306,7 @@ function register({ app, ipcMain: _ipcMain, appDir }) {
 
                 // Inject the two-way theme synchronization script (main window only)
                 if (windowType === 'index') {
-                    await win.webContents.executeJavaScript(RENDERER_SCRIPT, true);
+                    await win.webContents.executeJavaScript(getRendererScript(), true);
                 }
             } catch (err) {
                 console.error('[ZaDark Plugin] Error injecting renderer sync:', err);

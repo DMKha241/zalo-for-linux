@@ -1,4 +1,3 @@
-// @ts-nocheck
 'use strict';
 
 // Compose an unread-count badge onto a square base icon, using only Node's
@@ -25,14 +24,14 @@ const CRC_TABLE = (() => {
     return table;
 })();
 
-function crc32(buf) {
+function crc32(buf: Uint8Array): number {
     let c = 0xffffffff;
     for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
     return (c ^ 0xffffffff) >>> 0;
 }
 
 // --- PNG decode -------------------------------------------------------------
-function paeth(a, b, c) {
+function paeth(a: number, b: number, c: number): number {
     const p = a + b - c;
     const pa = Math.abs(p - a);
     const pb = Math.abs(p - b);
@@ -42,7 +41,7 @@ function paeth(a, b, c) {
     return c;
 }
 
-function decodePng(buffer) {
+function decodePng(buffer: Buffer): { width: number; height: number; data: Uint8Array } {
     if (!buffer.slice(0, 8).equals(PNG_SIGNATURE)) throw new Error('not a PNG');
 
     let width = 0;
@@ -129,7 +128,7 @@ function decodePng(buffer) {
 }
 
 // --- PNG encode (8-bit RGBA, filter 0) --------------------------------------
-function chunk(type, data) {
+function chunk(type: string, data: Uint8Array | Buffer): Buffer {
     const typeBuf = Buffer.from(type, 'ascii');
     const body = Buffer.concat([typeBuf, data]);
     const out = Buffer.alloc(data.length + 12);
@@ -139,7 +138,7 @@ function chunk(type, data) {
     return out;
 }
 
-function encodePng(width, height, rgba) {
+function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
     const stride = width * 4;
     const raw = Buffer.alloc((stride + 1) * height);
     for (let y = 0; y < height; y++) {
@@ -168,7 +167,7 @@ function encodePng(width, height, rgba) {
 }
 
 // --- 5x7 bitmap font for 0-9 and '+' ---------------------------------------
-const GLYPHS = {
+const GLYPHS: Record<string, string[]> = {
     '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
     '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
     '2': ['01110', '10001', '00001', '00010', '00100', '01000', '11111'],
@@ -185,7 +184,7 @@ const GLYPH_W = 5;
 const GLYPH_H = 7;
 
 // --- drawing helpers --------------------------------------------------------
-function blend(data, idx, r, g, b, a) {
+function blend(data: Uint8Array, idx: number, r: number, g: number, b: number, a: number): void {
     if (a >= 255) {
         data[idx] = r;
         data[idx + 1] = g;
@@ -201,7 +200,13 @@ function blend(data, idx, r, g, b, a) {
     data[idx + 3] = Math.max(data[idx + 3], a);
 }
 
-function fillDisc(img, cx, cy, radius, rgb) {
+function fillDisc(
+    img: { width: number; height: number; data: Uint8Array },
+    cx: number,
+    cy: number,
+    radius: number,
+    rgb: [number, number, number],
+): void {
     const { width, height, data } = img;
     const x0 = Math.max(0, Math.floor(cx - radius - 1));
     const x1 = Math.min(width - 1, Math.ceil(cx + radius + 1));
@@ -221,7 +226,14 @@ function fillDisc(img, cx, cy, radius, rgb) {
     }
 }
 
-function drawGlyph(img, glyph, originX, originY, scale, rgb) {
+function drawGlyph(
+    img: { width: number; height: number; data: Uint8Array },
+    glyph: string[],
+    originX: number,
+    originY: number,
+    scale: number,
+    rgb: [number, number, number],
+): void {
     const { width, height, data } = img;
     for (let gy = 0; gy < GLYPH_H; gy++) {
         const row = glyph[gy];
@@ -239,7 +251,14 @@ function drawGlyph(img, glyph, originX, originY, scale, rgb) {
     }
 }
 
-function drawText(img, text, cx, cy, scale, rgb) {
+function drawText(
+    img: { width: number; height: number; data: Uint8Array },
+    text: string,
+    cx: number,
+    cy: number,
+    scale: number,
+    rgb: [number, number, number],
+): void {
     const spacing = scale; // gap between glyphs
     const totalW = text.length * GLYPH_W * scale + (text.length - 1) * spacing;
     const totalH = GLYPH_H * scale;
@@ -252,21 +271,30 @@ function drawText(img, text, cx, cy, scale, rgb) {
     }
 }
 
-/**
- * Render a tray icon: the base icon with an unread-count badge in the
- * top-right corner. count <= 0 returns the base icon re-encoded unchanged.
- * Returns a PNG Buffer.
- */
-function renderTrayBadge(basePngBuffer, count, options = {}) {
-    const img = decodePng(basePngBuffer);
+// Draw the badge onto a copy of a decoded image so the cached base stays clean.
+interface BadgeRenderOptions {
+    badgeColor?: [number, number, number];
+    textColor?: [number, number, number];
+}
+
+function renderBadgeImage(
+    baseImage: { width: number; height: number; data: Uint8Array },
+    count: number,
+    options: BadgeRenderOptions = {},
+) {
+    const img = {
+        width: baseImage.width,
+        height: baseImage.height,
+        data: new Uint8Array(baseImage.data),
+    };
     const n = Math.max(0, Math.floor(count) || 0);
-    if (n <= 0) return encodePng(img.width, img.height, img.data);
+    if (n <= 0) return img;
 
     const text = n > 99 ? '99+' : String(n);
     const size = Math.min(img.width, img.height);
 
-    const red = options.badgeColor || [240, 54, 54];
-    const white = options.textColor || [255, 255, 255];
+    const red: [number, number, number] = options.badgeColor || [240, 54, 54];
+    const white: [number, number, number] = options.textColor || [255, 255, 255];
 
     // Badge sits in the top-right; larger for longer text so digits stay legible.
     const radius = size * (text.length >= 3 ? 0.3 : text.length === 2 ? 0.27 : 0.24);
@@ -283,8 +311,51 @@ function renderTrayBadge(basePngBuffer, count, options = {}) {
     const scaleH = Math.floor(availH / GLYPH_H);
     const scale = Math.max(1, Math.min(scaleW, scaleH));
     drawText(img, text, cx, cy, scale, white);
+    return img;
+}
 
+/**
+ * Render a tray icon: the base icon with an unread-count badge in the
+ * top-right corner. count <= 0 returns the base icon re-encoded unchanged.
+ * Returns a PNG Buffer.
+ */
+function renderTrayBadge(basePngBuffer: Buffer, count: number, options: BadgeRenderOptions = {}) {
+    const img = renderBadgeImage(decodePng(basePngBuffer), count, options);
     return encodePng(img.width, img.height, img.data);
 }
 
-module.exports = { renderTrayBadge, decodePng, encodePng };
+// Electron's nativeImage bitmap is BGRA with premultiplied alpha, the same
+// layout as nativeImage.toBitmap(). Feeding it directly avoids a PNG deflate
+// (7 ms on a 256x256 icon) on every unread-count change.
+function toTrayBitmap(rgba: Uint8Array): Buffer {
+    const out = Buffer.allocUnsafe(rgba.length);
+    for (let i = 0; i < rgba.length; i += 4) {
+        const a = rgba[i + 3];
+        out[i] = Math.round((rgba[i + 2] * a) / 255);
+        out[i + 1] = Math.round((rgba[i + 1] * a) / 255);
+        out[i + 2] = Math.round((rgba[i] * a) / 255);
+        out[i + 3] = a;
+    }
+    return out;
+}
+
+/**
+ * Render a decoded base image plus badge straight to the native bitmap layout.
+ * Accepts the object returned by decodePng so callers can decode the base once.
+ */
+function renderTrayBadgeBitmap(
+    baseImage: { width: number; height: number; data: Uint8Array },
+    count: number,
+    options: BadgeRenderOptions = {},
+) {
+    const img = renderBadgeImage(baseImage, count, options);
+    return { width: img.width, height: img.height, data: toTrayBitmap(img.data) };
+}
+
+module.exports = {
+    renderTrayBadge,
+    renderTrayBadgeBitmap,
+    toTrayBitmap,
+    decodePng,
+    encodePng,
+};

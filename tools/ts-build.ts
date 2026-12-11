@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { transformSync, type TransformOptions } from 'oxc-transform';
+import { minifySync } from 'oxc-minify';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const BUILD = path.join(ROOT, 'build');
@@ -25,6 +26,18 @@ const SKIP_DIR_NAMES: Record<string, true> = {
     __pycache__: true,
     '.cargo': true,
 };
+
+// Renderer bundles are injected as strings into Zalo pages on every window, so
+// their parse/compile cost and source size matter. Main-process code stays
+// readable for stack traces.
+const MINIFY_TARGETS = [
+    /^plugins\/advanced-settings\/inject-menu\.js$/,
+    /^plugins\/advanced-settings\/inject-menu-core\.js$/,
+    /^plugins\/language-core\/renderer\.js$/,
+    /^plugins\/offline\/renderer\.js$/,
+    /^plugins\/recalled-messages\/(?:log|renderer)\.js$/,
+    /^plugins\/zadark\/renderer\.js$/,
+];
 
 const ZCALL_SKIP = [
     /(^|\/)(target|\.cargo|__pycache__)\//,
@@ -84,8 +97,30 @@ function build() {
                 );
             }
             const out = path.join(BUILD, rel.replace(/\.ts$/, '.js'));
+            const outRel = path.relative(BUILD, out).split(path.sep).join('/');
+            let code = result.code;
+            if (MINIFY_TARGETS.some((pattern) => pattern.test(outRel))) {
+                const keepStableNames =
+                    outRel.endsWith('advanced-settings/inject-menu.js') ||
+                    outRel.endsWith('language-core/renderer.js');
+                const minified = minifySync(outRel, code, {
+                    compress: keepStableNames
+                        ? { keepNames: { function: true, class: true } }
+                        : true,
+                    // Harnesses patch stable identifiers in these two scripts;
+                    // keep their names readable.
+                    mangle: !keepStableNames,
+                    codegen: { removeWhitespace: true },
+                });
+                if (minified.errors.length > 0) {
+                    throw new Error(
+                        `${rel}: minify failed: ${minified.errors.map((error) => error.message).join('; ')}`,
+                    );
+                }
+                code = minified.code + '\n//# sourceURL=zalo-linux/' + outRel + '\n';
+            }
             fs.mkdirSync(path.dirname(out), { recursive: true });
-            fs.writeFileSync(out, result.code);
+            fs.writeFileSync(out, code);
             emitted += 1;
         }
     }

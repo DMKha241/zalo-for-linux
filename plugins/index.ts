@@ -1,4 +1,3 @@
-// @ts-nocheck
 'use strict';
 
 // Feature plugins
@@ -12,9 +11,48 @@ const zadarkPlugin = require('./zadark');
 const recalledMessagesPlugin = require('./recalled-messages');
 const captureDelayPlugin = require('./capture-delay');
 
-let activeAdvancedSettings = null;
-let activeDevMode = null;
-let currentLanguageLocale = null;
+type ElectronApp = import('electron').App;
+type ElectronIpcMain = import('electron').IpcMain;
+type ElectronBrowserWindow = typeof import('electron').BrowserWindow;
+type ElectronDialog = import('electron').Dialog;
+type ElectronNativeImage = import('electron').NativeImage;
+type ElectronTray = import('electron').Tray;
+
+interface AdvancedSettingsHandle {
+    setLocale?(locale: string): boolean;
+    setKeepRecalledHandler?(handler: (enabled: boolean) => unknown): void;
+    setUserscriptsHandler?(handler: (...args: unknown[]) => unknown): void;
+    assertSender?(event: unknown): void;
+    assertManagerSender?(event: unknown): void;
+    onLanguageUpdateRequest?(request: unknown): boolean;
+}
+
+interface PluginContext {
+    app: ElectronApp;
+    ipcMain: ElectronIpcMain;
+    BrowserWindow: ElectronBrowserWindow;
+    dialog: ElectronDialog;
+    nativeImage: ElectronNativeImage;
+    tray: ElectronTray | null;
+    appDir?: string;
+    iconPath?: string;
+    onTrayMenuChanged?: () => void;
+}
+
+interface DevModeHandle {
+    setLocale?(locale: 'vi' | 'en'): boolean;
+    onLanguageUpdateRequest?(request: unknown): boolean;
+    dispose?(): void;
+    getTrayMenuItems?(): Array<{ label: string; click: () => void }>;
+}
+
+interface LanguageTarget {
+    onLanguageUpdateRequest?(request: unknown): unknown;
+}
+
+let activeAdvancedSettings: AdvancedSettingsHandle | null = null;
+let activeDevMode: DevModeHandle | null = null;
+let currentLanguageLocale: 'vi' | 'en' | null = null;
 let languageRequestSequence = 0;
 
 /**
@@ -23,7 +61,7 @@ let languageRequestSequence = 0;
  * @param {string} name Plugin identifier for logging
  * @param {Function} fn Function to execute
  */
-function safeRegister(name, fn) {
+function safeRegister(name: string, fn: () => unknown): unknown {
     try {
         return fn();
     } catch (error) {
@@ -36,7 +74,7 @@ function safeRegister(name, fn) {
  * Runs before Zalo's bootstrap so the patched screencap bundle can read the
  * configured capture delay from this process.
  */
-function initEarly(context = {}) {
+function initEarly(context: { app?: ElectronApp } = {}) {
     if (context.app) captureDelayPlugin.install({ app: context.app });
 }
 
@@ -53,7 +91,7 @@ function initEarly(context = {}) {
  * @param {string} [context.appDir]
  * @param {string} [context.iconPath]
  */
-function register(context = {}) {
+function register(context: PluginContext) {
     const { app, ipcMain, BrowserWindow, dialog, nativeImage, tray, appDir, iconPath } = context;
 
     // 1. Core runtime state shared with the main process and settings UI.
@@ -68,7 +106,7 @@ function register(context = {}) {
         return null;
     });
 
-    activeDevMode = devMode;
+    activeDevMode = devMode as DevModeHandle | null;
     if (currentLanguageLocale && activeDevMode && typeof activeDevMode.setLocale === 'function') {
         activeDevMode.setLocale(currentLanguageLocale);
     }
@@ -106,7 +144,7 @@ function register(context = {}) {
             });
         }
         return null;
-    });
+    }) as AdvancedSettingsHandle | null;
     activeAdvancedSettings = advancedSettings;
     if (
         currentLanguageLocale &&
@@ -156,7 +194,7 @@ function register(context = {}) {
  * Main-process fan-out for plugin-owned windows that cannot access the
  * Zalo renderer's ZaloLanguage global. Locale is an in-memory snapshot only.
  */
-function updateLanguage(locale) {
+function updateLanguage(locale: string) {
     if (locale !== 'vi' && locale !== 'en') return false;
     const previousLocale = currentLanguageLocale;
     currentLanguageLocale = locale;
@@ -168,10 +206,11 @@ function updateLanguage(locale) {
         source: 'zalo',
         timestamp: Date.now(),
     });
-    for (const [name, target] of [
+    const targets: Array<[string, LanguageTarget | null]> = [
         ['advanced-settings', activeAdvancedSettings],
         ['dev-mode', activeDevMode],
-    ]) {
+    ];
+    for (const [name, target] of targets) {
         try {
             if (target && typeof target.onLanguageUpdateRequest === 'function')
                 target.onLanguageUpdateRequest(request);

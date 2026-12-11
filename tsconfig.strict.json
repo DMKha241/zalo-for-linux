@@ -1,0 +1,17 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "strict": true
+    },
+    "include": ["plugins/**/*.ts", "types/**/*.d.ts"],
+    "exclude": [
+        "plugins/zcall/**",
+        "node_modules",
+        "build",
+        "app",
+        "dist",
+        "temp",
+        "target",
+        "vendor"
+    ]
+}

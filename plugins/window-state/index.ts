@@ -37,20 +37,70 @@ const DEFAULT_SAVE_DELAY_MS = 250;
 // layout (min width 550) is saved and restored.
 const MIN_MAIN_LAYOUT_WIDTH = 500;
 
-function boundsEqual(a, b) {
+interface Bounds {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+interface ScreenApi {
+    getDisplayMatching(bounds: Bounds): { workArea: Bounds } | null;
+}
+
+interface WindowStateWindow {
+    isDestroyed(): boolean;
+    getMinimumSize(): [number, number];
+    isMaximized(): boolean;
+    getNormalBounds(): Bounds;
+    getBounds(): Bounds;
+    isVisible(): boolean;
+    isMinimized(): boolean;
+    isFullScreen(): boolean;
+    setBounds(bounds: Bounds, animate?: boolean): void;
+    setSize(width: number, height: number, animate?: boolean): void;
+    hide(...args: unknown[]): unknown;
+    unmaximize(...args: unknown[]): unknown;
+    maximize(): void;
+    on(event: string, listener: (...args: unknown[]) => void): unknown;
+    once(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+interface WindowStateTimers {
+    setTimeout(callback: () => void, delayMs: number): unknown;
+    clearTimeout(timer: unknown): void;
+}
+
+interface WindowStateOptions {
+    screen?: ScreenApi | null;
+    canPosition?: boolean;
+    settleMs?: number;
+    saveDelayMs?: number;
+    stateFile?: string | null;
+    timers?: WindowStateTimers;
+}
+
+function boundsEqual(a: Bounds | null, b: Bounds | null): boolean {
     return !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function isValidBounds(b) {
+function isValidBounds(b: unknown): b is Bounds {
+    if (!b || typeof b !== 'object') return false;
+    const candidate = b as Partial<Bounds>;
     return (
-        !!b && [b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0
+        [candidate.x, candidate.y, candidate.width, candidate.height].every(Number.isFinite) &&
+        Number(candidate.width) > 0 &&
+        Number(candidate.height) > 0
     );
 }
 
-function readStateFile(file) {
+function readStateFile(file: string | null): { bounds: Bounds; maximized: boolean } | null {
     if (!file) return null;
     try {
-        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const data = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+            bounds?: unknown;
+            maximized?: unknown;
+        };
         if (!isValidBounds(data.bounds)) return null;
         return { bounds: data.bounds, maximized: data.maximized === true };
     } catch (_) {
@@ -60,7 +110,7 @@ function readStateFile(file) {
 
 // Clamp bounds into the work area of the display they belong to, so a window
 // saved on a monitor that is gone does not come back off-screen.
-function fitToScreen(bounds, screen) {
+function fitToScreen(bounds: Bounds | null, screen: ScreenApi | null): Bounds | null {
     if (!bounds || !screen) return bounds;
     const display = screen.getDisplayMatching(bounds);
     if (!display || !display.workArea) return bounds;
@@ -81,29 +131,29 @@ function createWindowStateController({
     // JSON file keeping the state across restarts; null disables it.
     stateFile = null,
     timers = { setTimeout, clearTimeout },
-} = {}) {
-    let win = null;
-    let normalBounds = null;
+}: WindowStateOptions = {}) {
+    let win: WindowStateWindow | null = null;
+    let normalBounds: Bounds | null = null;
     let maximized = false;
     // State to restore on the next show, taken when the window gets hidden.
-    let pending = null;
+    let pending: { maximized: boolean; bounds: Bounds | null } | null = null;
     // After re-showing a maximized window, the WM's restore geometry is gone:
     // put our own back on the first un-maximize.
     let fixNextUnmaximize = false;
-    let saveTimer = null;
-    let restoreTimer = null;
+    let saveTimer: unknown = null;
+    let restoreTimer: unknown = null;
     let restoring = false;
     let suppressUnmaximize = false;
     // State saved by the previous run, applied once the chat layout is shown.
-    let savedState = readStateFile(stateFile);
-    let lastWritten = null;
+    let savedState: { bounds: Bounds | null; maximized: boolean } | null = readStateFile(stateFile);
+    let lastWritten: string | null = null;
 
-    function alive() {
-        return win && !win.isDestroyed();
+    function alive(): boolean {
+        return Boolean(win && !win.isDestroyed());
     }
 
-    function isMainLayout() {
-        return win.getMinimumSize()[0] >= MIN_MAIN_LAYOUT_WIDTH;
+    function isMainLayout(): boolean {
+        return Boolean(win && win.getMinimumSize()[0] >= MIN_MAIN_LAYOUT_WIDTH);
     }
 
     function writeStateFile() {
@@ -117,13 +167,23 @@ function createWindowStateController({
     }
 
     function readState() {
-        maximized = win.isMaximized();
-        normalBounds = maximized ? win.getNormalBounds() : win.getBounds();
+        const target = win;
+        if (!target) return;
+        maximized = target.isMaximized();
+        normalBounds = maximized ? target.getNormalBounds() : target.getBounds();
     }
 
     function save() {
         saveTimer = null;
-        if (!alive() || restoring || !win.isVisible() || win.isMinimized() || win.isFullScreen())
+        const target = win;
+        if (
+            !alive() ||
+            !target ||
+            restoring ||
+            !target.isVisible() ||
+            target.isMinimized() ||
+            target.isFullScreen()
+        )
             return;
         readState();
         writeStateFile();
@@ -136,18 +196,20 @@ function createWindowStateController({
 
     // Called just before the window is hidden, while its state is still right.
     function snapshot() {
-        if (!alive() || !win.isVisible() || win.isMinimized()) return;
+        const target = win;
+        if (!alive() || !target || !target.isVisible() || target.isMinimized()) return;
         if (saveTimer) {
             timers.clearTimeout(saveTimer);
             saveTimer = null;
         }
-        if (!win.isFullScreen()) readState();
+        if (!target.isFullScreen()) readState();
         pending = { maximized, bounds: normalBounds };
         writeStateFile();
     }
 
-    function applyBounds(bounds) {
+    function applyBounds(bounds: Bounds): void {
         const target = fitToScreen(bounds, screen);
+        if (!target || !win) return;
         if (canPosition) {
             if (!boundsEqual(win.getBounds(), target)) win.setBounds(target, false);
         } else {
@@ -155,8 +217,10 @@ function createWindowStateController({
         }
     }
 
-    function canRestore() {
-        return alive() && win.isVisible() && !win.isMinimized() && !win.isFullScreen();
+    function canRestore(): boolean {
+        return Boolean(
+            alive() && win && win.isVisible() && !win.isMinimized() && !win.isFullScreen(),
+        );
     }
 
     function restore() {
@@ -167,20 +231,21 @@ function createWindowStateController({
             state = savedState;
             savedState = null;
         }
-        if (!state || !canRestore()) return;
+        const target = win;
+        if (!state || !target || !canRestore()) return;
         // Whatever gets restored now supersedes the previous run's state.
         savedState = null;
 
         restoring = true;
         try {
             if (state.maximized) {
-                if (!win.isMaximized()) {
+                if (!target.isMaximized()) {
                     if (state.bounds) applyBounds(state.bounds);
-                    win.maximize();
+                    target.maximize();
                 }
                 fixNextUnmaximize = !!state.bounds;
             } else if (state.bounds) {
-                if (win.isMaximized()) win.unmaximize();
+                if (target.isMaximized()) target.unmaximize();
                 applyBounds(state.bounds);
             }
         } finally {
@@ -196,17 +261,19 @@ function createWindowStateController({
 
     // Zalo switches from the login layout to the chat layout by resizing the
     // same window, which is when the previous run's state can be applied.
-    function onResize() {
+    function onResize(): void {
         if (savedState) scheduleRestore();
         scheduleSave();
     }
 
-    function onUnmaximize() {
-        if (fixNextUnmaximize && !restoring && normalBounds) {
+    function onUnmaximize(): void {
+        const bounds = normalBounds;
+        if (fixNextUnmaximize && !restoring && bounds) {
             fixNextUnmaximize = false;
             // Let the WM apply its own geometry first, then replace it.
             timers.setTimeout(() => {
-                if (alive() && !win.isMaximized()) applyBounds(normalBounds);
+                const target = win;
+                if (target && !target.isDestroyed() && !target.isMaximized()) applyBounds(bounds);
             }, settleMs);
         }
         scheduleSave();
@@ -214,7 +281,7 @@ function createWindowStateController({
 
     // Our close listener runs before Zalo's, so the snapshot still sees the
     // maximized state, and Zalo's unmaximize() before hide() is skipped.
-    function onClose() {
+    function onClose(): void {
         snapshot();
         suppressUnmaximize = true;
         timers.setTimeout(() => {
@@ -222,17 +289,17 @@ function createWindowStateController({
         }, 0);
     }
 
-    function attach(target) {
+    function attach(target: WindowStateWindow): boolean {
         if (win || !target || target.isDestroyed()) return false;
         win = target;
 
         const originalHide = win.hide;
-        win.hide = function (...args) {
+        win.hide = function (this: WindowStateWindow, ...args: unknown[]) {
             snapshot();
             return originalHide.apply(this, args);
         };
         const originalUnmaximize = win.unmaximize;
-        win.unmaximize = function (...args) {
+        win.unmaximize = function (this: WindowStateWindow, ...args: unknown[]) {
             if (suppressUnmaximize) return undefined;
             return originalUnmaximize.apply(this, args);
         };
@@ -256,11 +323,11 @@ function createWindowStateController({
 
     // Remember a maximize that happened while the window could not be shown
     // (start-hidden), so the first real show maximizes it properly.
-    function requestMaximize() {
+    function requestMaximize(): void {
         if (savedState) {
             normalBounds = savedState.bounds;
             savedState = null;
-        } else if (alive()) {
+        } else if (win && !win.isDestroyed()) {
             normalBounds = win.getNormalBounds();
         }
         maximized = true;

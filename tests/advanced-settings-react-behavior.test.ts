@@ -465,8 +465,8 @@ function createHarness({ confirmManagerAvailable = true } = {}) {
     const menuSource = fs
         .readFileSync(path.join(__dirname, '../plugins/advanced-settings/inject-menu.js'), 'utf8')
         .replace(
-            'const pending = Object.create(null);',
-            'const pending = window.__testPending = Object.create(null);',
+            /pending\s*=\s*Object\.create\(null\)/,
+            'pending = window.__testPending = Object.create(null)',
         );
     vm.runInNewContext(menuSource, {
         window,
@@ -1630,7 +1630,7 @@ test('Userscripts Manager opens each script in its own native StackPage and uses
     );
     assert.match(
         editorSource,
-        /rows: Math\.max\(\s*17,\s*code\.split\(\/\\r\\n\|\\r\|\\n\/\)\.length,\s*editorLineRows\.reduce\(\s*\(total, count\) => total \+ count,\s*0,?\s*\),?\s*\)/,
+        /rows: Math\.max\(\s*17,\s*code\.split\(\/\\r\\n\|\\r\|\\n\/\)\.length,\s*editorLineRows\.reduce\(\s*\(total(?:: [^,]*)?, count(?:: [^)]*)?\)\s*=>\s*total \+ count,\s*0,?\s*\),?\s*\)/,
         'textarea expansion counts measured soft-wrap rows as well as actual source lines',
     );
     assert.equal(

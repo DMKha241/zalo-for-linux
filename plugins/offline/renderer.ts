@@ -1,12 +1,49 @@
-// @ts-nocheck
 'use strict';
 
 // Kept independent of webpack module names so the state machine can be tested
 // without starting Electron or accessing a real account.
-function createOfflineController(env) {
+interface CachedLoginInfo {
+    config?: { uid?: unknown; current_time?: number };
+    requestStartTime?: number;
+}
+
+interface CachedOfflineRecord {
+    version?: number;
+    clientId?: string;
+    info?: CachedLoginInfo | null;
+}
+
+interface OfflineStorage {
+    read(): Promise<unknown>;
+    write(record: unknown): Promise<unknown>;
+    clear(): Promise<unknown>;
+    refresh(): Promise<unknown>;
+}
+
+interface OfflineSettings {
+    clientId: string;
+    userId?: unknown;
+    onOffline(): void;
+}
+
+interface OfflineEnvironment {
+    storage: OfflineStorage;
+    setTimeout(callback: () => void, delayMs: number): unknown;
+    clearTimeout(timer: unknown): void;
+    reportActive?(active: boolean): void;
+    showStatus(status: string): void;
+    reload(): Promise<unknown>;
+    now(): number;
+    isOnline(): boolean;
+    onOnline(callback: () => void): void;
+    onUnload(callback: () => void): void;
+}
+
+function createOfflineController(env: OfflineEnvironment) {
     const { storage, setTimeout, clearTimeout } = env;
-    const reportActive = typeof env.reportActive === 'function' ? env.reportActive : () => {};
-    function setReportedActive(active) {
+    const reportActive =
+        typeof env.reportActive === 'function' ? env.reportActive : (_active: boolean) => {};
+    function setReportedActive(active: boolean): void {
         try {
             reportActive(active);
         } catch (error) {
@@ -19,16 +56,25 @@ function createOfflineController(env) {
     let recovered = false;
     let refreshing = false;
     let generation = 0;
-    let retryTimer;
-    let request;
-    let inFlight;
-    let options;
+    let retryTimer: unknown = null;
+    let request: (() => Promise<unknown>) | null = null;
+    let inFlight: Promise<unknown> | null = null;
+    let options: OfflineSettings | null = null;
 
-    function networkError(error) {
+    function networkError(error: unknown): boolean {
         // An authentication/server response must never be replaced by old credentials.
-        if (error && ((error.data && error.data.error_code != null) || error.error_code != null))
+        const failure = error as {
+            data?: { error_code?: unknown };
+            error_code?: unknown;
+            code?: unknown;
+            status?: number;
+        } | null;
+        if (
+            failure &&
+            ((failure.data && failure.data.error_code != null) || failure.error_code != null)
+        )
             return false;
-        const code = (error && error.code) || error;
+        const code = (failure && failure.code) || error;
         return (
             [
                 'ERR_NO_NETWORK',
@@ -40,15 +86,21 @@ function createOfflineController(env) {
                 'ERR_CONNECTION_REFUSED',
                 'ERR_NETWORK_CHANGED',
                 'OFFLINE_STARTUP_TIMEOUT',
-            ].includes(code) || !!(error && error.status === 0)
+            ].includes(code as string) || !!(failure && failure.status === 0)
         );
     }
 
-    function sessionRejected(error) {
+    function sessionRejected(error: unknown): boolean {
+        const failure = error as {
+            data?: { error_code?: unknown };
+            error_code?: unknown;
+            code?: unknown;
+        } | null;
         const code =
-            error && ((error.data && error.data.error_code) || error.error_code || error.code);
+            failure &&
+            ((failure.data && failure.data.error_code) || failure.error_code || failure.code);
         // Zalo's ERR_SESSION_TIMEOUT, ERR_KICK_OUT and invalid-account responses.
-        return [102, 600, 210, 212].includes(code);
+        return [102, 600, 210, 212].includes(code as number);
     }
 
     function schedule() {
@@ -81,7 +133,7 @@ function createOfflineController(env) {
     async function onlineRequest() {
         if (inFlight) return inFlight;
         const current = generation;
-        let deadline;
+        let deadline: unknown;
         // Some upstream requests wait in the network queue indefinitely. Bound the
         // attempt as well as startup so reconnect polling can make progress.
         inFlight = Promise.race([
@@ -92,10 +144,11 @@ function createOfflineController(env) {
         ])
             .then(async (info) => {
                 if (current !== generation || stopped) throw { code: 'OFFLINE_CANCELLED' };
-                if (!info || !info.config || !info.config.uid)
+                const record = info as { config?: { uid?: unknown } } | null | undefined;
+                if (!record || !record.config || !record.config.uid)
                     throw new Error('Invalid login information');
                 await storage
-                    .write({ version: 1, clientId: options.clientId, info })
+                    .write({ version: 1, clientId: options ? options.clientId : '', info })
                     .catch(() => false);
                 if (current !== generation || stopped) throw { code: 'OFFLINE_CANCELLED' };
                 if (offline) {
@@ -118,7 +171,7 @@ function createOfflineController(env) {
         return inFlight;
     }
 
-    async function retry() {
+    async function retry(): Promise<void> {
         if (!offline || stopped || recovered) return;
         try {
             await onlineRequest();
@@ -128,7 +181,7 @@ function createOfflineController(env) {
         schedule();
     }
 
-    async function invalidate() {
+    async function invalidate(): Promise<void> {
         stopped = true;
         generation++;
         clearTimeout(retryTimer);
@@ -136,28 +189,23 @@ function createOfflineController(env) {
         await storage.clear().catch(() => {});
     }
 
-    async function fetchLoginInfo(makeRequest, settings) {
+    async function fetchLoginInfo(
+        makeRequest: () => Promise<unknown>,
+        settings: OfflineSettings,
+    ): Promise<unknown> {
         request = makeRequest;
         options = settings;
         offline = false;
         setReportedActive(false);
         const current = generation;
-        let cached = await storage.read().catch(() => null);
-        if (
-            !cached ||
-            cached.version !== 1 ||
-            cached.clientId !== settings.clientId ||
-            !settings.userId ||
-            !cached.info ||
-            !cached.info.config ||
-            String(cached.info.config.uid) !== String(settings.userId)
-        )
-            cached = null;
-        if (current !== generation || stopped) throw { code: 'OFFLINE_CANCELLED' };
-        if (!cached) return onlineRequest();
-
+        // Online startup must not wait for IPC, cookie-key derivation or disk
+        // decryption; only read the cache when already offline or after a
+        // network failure needs the fallback.
+        const readCache = () =>
+            storage.read().catch(() => null) as Promise<CachedOfflineRecord | null>;
+        const cachedPromise = env.isOnline() ? null : readCache();
         if (env.isOnline()) {
-            let timeout;
+            let timeout: unknown;
             try {
                 return await Promise.race([
                     onlineRequest(),
@@ -174,6 +222,19 @@ function createOfflineController(env) {
                 clearTimeout(timeout);
             }
         }
+        let cached = cachedPromise ? await cachedPromise : await readCache();
+        if (
+            !cached ||
+            cached.version !== 1 ||
+            cached.clientId !== settings.clientId ||
+            !settings.userId ||
+            !cached.info ||
+            !cached.info.config ||
+            String(cached.info.config.uid) !== String(settings.userId)
+        )
+            cached = null;
+        if (current !== generation || stopped) throw { code: 'OFFLINE_CANCELLED' };
+        if (!cached) return onlineRequest();
         offline = true;
         setReportedActive(true);
         settings.onOffline();
@@ -181,7 +242,10 @@ function createOfflineController(env) {
         schedule();
         // Keep the server clock offset, rather than setting the clock back to the
         // time of the previous login. The original object remains untouched on disk.
-        const info = JSON.parse(JSON.stringify(cached.info));
+        const info = JSON.parse(JSON.stringify(cached.info)) as {
+            config: { current_time: number };
+            requestStartTime: number;
+        };
         const now = env.now();
         info.config.current_time += (now - info.requestStartTime) / 1000;
         info.requestStartTime = now;
@@ -217,11 +281,12 @@ if (
     window.__zaloOfflineBridge &&
     typeof window.__zaloOfflineBridge.request === 'function'
 ) {
+    const bridge = window.__zaloOfflineBridge;
     const localeMessages = window.__zaloLinuxOfflineMessages || {};
-    let currentLocale = null;
-    let currentStatus = null;
-    let statusBadge = null;
-    let unregisterLanguage = null;
+    let currentLocale: 'vi' | 'en' | null = null;
+    let currentStatus: string | null = null;
+    let statusBadge: HTMLDivElement | null = null;
+    let unregisterLanguage: (() => void) | null = null;
 
     function renderStatus() {
         if (!currentStatus || !currentLocale) return;
@@ -240,14 +305,15 @@ if (
         statusBadge.textContent = message;
     }
 
-    function onLanguageUpdateRequest(request) {
+    function onLanguageUpdateRequest(request: unknown): void {
+        const update = request as { type?: unknown; locale?: unknown } | null;
         if (
-            !request ||
-            request.type !== 'LANGUAGE_UPDATE_REQUEST' ||
-            (request.locale !== 'vi' && request.locale !== 'en')
+            !update ||
+            update.type !== 'LANGUAGE_UPDATE_REQUEST' ||
+            (update.locale !== 'vi' && update.locale !== 'en')
         )
             return;
-        currentLocale = request.locale;
+        currentLocale = update.locale;
         renderStatus();
     }
 
@@ -279,29 +345,26 @@ if (
         { once: true },
     );
 
-    const request = window.__zaloOfflineBridge.request;
     const storage = Object.freeze({
-        read: () => request('read'),
-        write: (record) => request('write', record),
-        clear: () => request('clear'),
-        refresh: () => request('refresh'),
+        read: () => bridge.request('read'),
+        write: (record: unknown) => bridge.request('write', record),
+        clear: () => bridge.request('clear'),
+        refresh: () => bridge.request('refresh'),
     });
 
     window.__zaloOffline = createOfflineController({
         storage,
-        reportActive: (active) => {
-            if (typeof window.__zaloOfflineBridge.reportActive === 'function') {
-                window.__zaloOfflineBridge.reportActive(active);
-            }
+        reportActive: (active: boolean) => {
+            if (typeof bridge.reportActive === 'function') bridge.reportActive(active);
         },
-        setTimeout: window.setTimeout.bind(window),
-        clearTimeout: window.clearTimeout.bind(window),
+        setTimeout: (callback: () => void, delayMs: number) => window.setTimeout(callback, delayMs),
+        clearTimeout: (timer: unknown) => window.clearTimeout(timer as number),
         now: Date.now,
         isOnline: () => navigator.onLine,
         reload: () => storage.refresh(),
-        onOnline: (callback) => window.addEventListener('online', callback),
-        onUnload: (callback) => window.addEventListener('beforeunload', callback),
-        showStatus(status) {
+        onOnline: (callback: () => void) => window.addEventListener('online', callback),
+        onUnload: (callback: () => void) => window.addEventListener('beforeunload', callback),
+        showStatus(status: string) {
             currentStatus = status;
             renderStatus();
         },

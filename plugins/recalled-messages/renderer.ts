@@ -1,16 +1,16 @@
-// @ts-nocheck
 // Injected into the main Zalo page after log.js when "Keep recalled messages"
 // is enabled. window.__zaloLinuxRecalled.stop() undoes everything.
 (function () {
     'use strict';
 
     if (window.__zaloLinuxRecalled) return;
-    const { createRecallLog } = window.__zaloLinuxRecallLog;
+    const { createRecallLog } = window.__zaloLinuxRecallLog!;
     const localeMessages = window.__zaloLinuxRecalledMessages || {};
-    let currentLocale = null;
-    let unregisterLanguage = null;
+    let currentLocale: 'vi' | 'en' | null = null;
+    let unregisterLanguage: (() => void) | null = null;
 
-    function t(key, params = {}) {
+    function t(key: string, params: Record<string, unknown> = {}): string {
+        if (currentLocale === null) return '';
         const entry = localeMessages['recalled-messages.' + key];
         const template = entry && entry[currentLocale];
         if (typeof template !== 'string') return '';
@@ -20,14 +20,15 @@
         });
     }
 
-    function onLanguageUpdateRequest(request) {
+    function onLanguageUpdateRequest(request: unknown): void {
+        const update = request as { type?: unknown; locale?: unknown } | null;
         if (
-            !request ||
-            request.type !== 'LANGUAGE_UPDATE_REQUEST' ||
-            (request.locale !== 'vi' && request.locale !== 'en')
+            !update ||
+            update.type !== 'LANGUAGE_UPDATE_REQUEST' ||
+            (update.locale !== 'vi' && update.locale !== 'en')
         )
             return;
-        currentLocale = request.locale;
+        currentLocale = update.locale;
         render();
     }
 
@@ -62,7 +63,14 @@
         }, 0);
     }
     // Set once the recall-state module is found; it holds the logged-in account.
-    let account = null;
+    let account: { userId?: string } | null = null;
+    interface HookedModule {
+        convertToRecalled?: unknown;
+        setRecallMessage?: unknown;
+        userId?: string;
+        [key: string]: unknown;
+    }
+
     const log = createRecallLog(window.localStorage, {
         onWrite: requestFlush,
         owner: () => {
@@ -76,25 +84,35 @@
 
     let unseen = 0;
     let open = false;
-    const hooked = [];
+    const hooked: Array<{
+        target: Record<string, unknown>;
+        name: string;
+        original: (...args: unknown[]) => unknown;
+        wrapper: (...args: unknown[]) => unknown;
+    }> = [];
     let view = 'conversation';
     let lastConversation = '';
     let stopped = false;
-    const timers = [];
+    let placementTimer: ReturnType<typeof setInterval> | null = null;
 
     // Zalo replaces its local copy when a recall arrives, so the content has to
     // be copied when Zalo converts the message. Webpack module ids change between
     // builds, so the module is looked up by its function name.
-    function getRequire() {
+    interface RecalledWebpackRuntime {
+        c?: Record<string, { exports?: { default?: HookedModule } }>;
+        (id: string | number): unknown;
+    }
+
+    function getRequire(): RecalledWebpackRuntime | null {
         const chunks = window.webpackJsonp;
         if (!chunks) return null;
-        let req = null;
+        let req: RecalledWebpackRuntime | null = null;
         const id = 'zaloLinuxRecalled' + Date.now();
         chunks.push([
             [id],
             {
-                [id]: (_module, _exports, r) => {
-                    req = r;
+                [id]: (_module: unknown, _exports: unknown, runtime: RecalledWebpackRuntime) => {
+                    req = runtime;
                 },
             },
             [[id]],
@@ -102,7 +120,10 @@
         return req;
     }
 
-    function findModule(req, test) {
+    function findModule(
+        req: RecalledWebpackRuntime,
+        test: (holder: HookedModule) => boolean,
+    ): HookedModule | null {
         for (const mod of Object.values(req.c || {})) {
             try {
                 const holder = mod && mod.exports && mod.exports.default;
@@ -114,9 +135,13 @@
         return null;
     }
 
-    function wrap(target, name, before) {
-        const original = target[name];
-        const wrapper = function (...args) {
+    function wrap(
+        target: Record<string, unknown>,
+        name: string,
+        before: (...args: unknown[]) => void,
+    ) {
+        const original = target[name] as (...args: unknown[]) => unknown;
+        const wrapper = function (this: unknown, ...args: unknown[]) {
             try {
                 if (!stopped) before(...args);
             } catch (error) {
@@ -128,7 +153,7 @@
         hooked.push({ target, name, original, wrapper });
     }
 
-    let conversations = null;
+    let conversations: { activeConversationId?: unknown } | null = null;
     function activeConversationId() {
         try {
             const value = conversations && conversations.activeConversationId;
@@ -161,14 +186,24 @@
         if (!recallStateHooked) {
             const recallState = findModule(req, (h) => typeof h.setRecallMessage === 'function');
             if (recallState) {
-                wrap(recallState, 'setRecallMessage', (info) => {
-                    if (info && log.assignConversation(info.msgId, info.conversationId)) render();
+                wrap(recallState, 'setRecallMessage', (info: unknown) => {
+                    const value = info as { msgId?: string; conversationId?: string } | null;
+                    if (
+                        value &&
+                        value.msgId &&
+                        value.conversationId &&
+                        log.assignConversation(value.msgId, value.conversationId)
+                    )
+                        render();
                 });
                 recallStateHooked = true;
-                account = recallState;
+                account = recallState as { userId?: string };
             }
         }
-        if (!conversations) conversations = findModule(req, (h) => 'activeConversationId' in h);
+        if (!conversations)
+            conversations = findModule(req, (h) => 'activeConversationId' in h) as {
+                activeConversationId?: unknown;
+            } | null;
         return recallHooked && recallStateHooked && !!conversations;
     }
 
@@ -238,7 +273,7 @@
     header.append(title, clearButton, closeButton);
     const tabs = document.createElement('div');
     tabs.className = 'zlr-tabs';
-    const tabButtons = {};
+    const tabButtons: Record<string, HTMLButtonElement> = {};
     for (const key of ['conversation', 'all']) {
         const tab = document.createElement('button');
         tab.type = 'button';
@@ -286,7 +321,7 @@
     }
     viewer.addEventListener('click', hideImage);
 
-    function videoLink(url) {
+    function videoLink(url: string) {
         const link = document.createElement('button');
         link.type = 'button';
         link.className = 'zlr-video-link';
@@ -295,7 +330,7 @@
         return link;
     }
 
-    function formatTime(ms) {
+    function formatTime(ms: number | null | undefined) {
         if (!ms) return '?';
         return new Date(ms).toLocaleString(currentLocale === 'en' ? 'en-US' : 'vi-VN', {
             hour: '2-digit',
@@ -400,7 +435,7 @@
     // composer toolbar.
     function placeButton() {
         if (button.hidden) return;
-        const visible = (selector) =>
+        const visible = (selector: string) =>
             [...document.querySelectorAll(selector)]
                 .map((el) => el.getBoundingClientRect())
                 .filter((rect) => rect.width > 0 && rect.height > 0);
@@ -432,7 +467,7 @@
         panel.style.bottom = downward ? 'auto' : window.innerHeight - rect.top + 8 + 'px';
     }
 
-    function setOpen(value) {
+    function setOpen(value: boolean) {
         open = value;
         panel.hidden = !open;
         if (open) {
@@ -460,16 +495,12 @@
     });
 
     // Close like a popover: a click outside the panel or Escape dismisses it.
-    function onPointerDown(event) {
-        if (
-            open &&
-            !panel.contains(event.target) &&
-            !button.contains(event.target) &&
-            !viewer.contains(event.target)
-        )
+    function onPointerDown(event: PointerEvent) {
+        const target = event.target as Node | null;
+        if (open && !panel.contains(target) && !button.contains(target) && !viewer.contains(target))
             setOpen(false);
     }
-    function onKeyDown(event) {
+    function onKeyDown(event: KeyboardEvent) {
         if (event.key !== 'Escape' || (viewer.hidden && !open)) return;
         // Keep Zalo from also acting on the same Escape (closing a reply, search…).
         event.preventDefault();
@@ -486,24 +517,42 @@
     render();
 
     // The chat pane moves when the window is resized, the conversation list is
-    // collapsed or a reply preview opens.
-    timers.push(
-        setInterval(() => {
-            const conversationId = activeConversationId();
-            if (conversationId !== lastConversation) {
-                lastConversation = conversationId;
-                view = 'conversation';
-                render();
-            }
-            placeButton();
-            if (open) placePanel();
-        }, 300),
-    );
+    // collapsed or a reply preview opens. A hidden Zalo window has no layout to
+    // follow, so stop the timer until it is visible again.
+    function tickPlacement() {
+        const conversationId = activeConversationId();
+        if (conversationId !== lastConversation) {
+            lastConversation = conversationId;
+            view = 'conversation';
+            render();
+        }
+        placeButton();
+        if (open) placePanel();
+    }
+    function startPlacement() {
+        if (stopped || document.hidden || placementTimer !== null) return;
+        placementTimer = setInterval(tickPlacement, 300);
+    }
+    function stopPlacement() {
+        if (placementTimer === null) return;
+        clearInterval(placementTimer);
+        placementTimer = null;
+    }
+    function onVisibilityChange() {
+        if (document.hidden) {
+            stopPlacement();
+            return;
+        }
+        tickPlacement();
+        startPlacement();
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    startPlacement();
 
     // Chat modules load lazily. Poll every second for the first five minutes,
     // then every ten seconds, and stop only once everything is hooked.
     let tries = 0;
-    let hookTimer = null;
+    let hookTimer: ReturnType<typeof setTimeout> | null = null;
     function scheduleHook() {
         hookTimer = setTimeout(
             () => {
@@ -518,10 +567,11 @@
     window.__zaloLinuxRecalled = {
         stop() {
             stopped = true;
-            for (const timer of timers) clearInterval(timer);
-            clearTimeout(hookTimer);
+            stopPlacement();
+            clearTimeout(hookTimer as unknown as number);
             document.removeEventListener('pointerdown', onPointerDown, true);
             document.removeEventListener('keydown', onKeyDown, true);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
             window.removeEventListener('zalo-language:ready', onLanguageReady);
             if (typeof unregisterLanguage === 'function') {
                 unregisterLanguage();

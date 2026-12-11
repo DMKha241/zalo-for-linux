@@ -1,14 +1,25 @@
-// @ts-nocheck
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 
+type ElectronApp = import('electron').App;
+type ElectronBrowserWindow = typeof import('electron').BrowserWindow;
+type ElectronWindow = import('electron').BrowserWindow;
+type ElectronInput = import('electron').Input;
+type ElectronEvent = import('electron').Event;
+
+interface DevModeContext {
+    app: ElectronApp;
+    BrowserWindow: ElectronBrowserWindow;
+    onTrayMenuChanged?: () => void;
+}
+
 const ENV_OVERRIDE = 'ZALO_DEV_MODE';
 const BACKGROUND_WINDOW_TITLES = new Set(['Shared Worker', 'SQLite']);
 
 // Dev Mode owns its preference, keyboard shortcut, DevTools policy and tray item.
-function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
+function register({ app, BrowserWindow, onTrayMenuChanged }: DevModeContext) {
     if (!app || typeof app.getPath !== 'function') {
         throw new TypeError('Dev Mode requires an Electron app instance.');
     }
@@ -21,14 +32,14 @@ function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
     const isForced = () => process.env[ENV_OVERRIDE] === '1';
     const messages = require('./locale.json').messages;
     let currentLocale = 'vi';
-    let lastFocusedWindow = null;
+    let lastFocusedWindow: ElectronWindow | null = null;
 
-    function translate(key) {
+    function translate(key: string): string {
         const entry = messages['dev-mode.' + key];
         return entry ? entry[currentLocale] : key;
     }
 
-    function setLocale(locale) {
+    function setLocale(locale: string): boolean {
         if (locale !== 'vi' && locale !== 'en') return false;
         currentLocale = locale;
         return true;
@@ -41,14 +52,15 @@ function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
                 ? settings
                 : {};
         } catch (error) {
-            if (error.code !== 'ENOENT') {
-                console.error('[dev-mode] Cannot read settings:', error.message);
+            const failure = error as NodeJS.ErrnoException;
+            if (failure.code !== 'ENOENT') {
+                console.error('[dev-mode] Cannot read settings:', failure.message);
             }
             return {};
         }
     }
 
-    function writeSettings(settings) {
+    function writeSettings(settings: Record<string, unknown>): Record<string, unknown> {
         fs.mkdirSync(userDataPath, { recursive: true });
         const temporary = configPath + '.tmp';
         fs.writeFileSync(temporary, JSON.stringify(settings, null, 2), { mode: 0o600 });
@@ -101,18 +113,18 @@ function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
         }
     }
 
-    function onWindowFocused(_event, win) {
+    function onWindowFocused(_event: unknown, win: ElectronWindow) {
         if (win && !win.isDestroyed() && !BACKGROUND_WINDOW_TITLES.has(win.getTitle())) {
             lastFocusedWindow = win;
         }
     }
 
-    function onWindowCreated(_event, win) {
+    function onWindowCreated(_event: unknown, win: ElectronWindow) {
         if (!win || !win.webContents) return;
         win.webContents.on('devtools-opened', () => {
             if (!getStatus().devModeEnabled) win.webContents.closeDevTools();
         });
-        win.webContents.on('before-input-event', (event, input) => {
+        win.webContents.on('before-input-event', (event: ElectronEvent, input: ElectronInput) => {
             if (input.control && input.shift && String(input.key).toLowerCase() === 'i') {
                 event.preventDefault();
                 toggleDevTools();
@@ -131,9 +143,11 @@ function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
         toggleDevTools,
         getLocale: () => currentLocale,
         setLocale,
-        onLanguageUpdateRequest(request) {
-            if (!request || request.type !== 'LANGUAGE_UPDATE_REQUEST') return false;
-            return setLocale(request.locale);
+        onLanguageUpdateRequest(request: unknown) {
+            const update = request as { type?: string; locale?: string } | null;
+            if (!update || update.type !== 'LANGUAGE_UPDATE_REQUEST' || !update.locale)
+                return false;
+            return setLocale(update.locale);
         },
         getTrayMenuItems() {
             if (!getStatus().devModeEnabled) return [];
@@ -144,7 +158,7 @@ function register({ app, BrowserWindow, onTrayMenuChanged } = {}) {
                 },
             ];
         },
-        setEnabled(enabled) {
+        setEnabled(enabled: unknown) {
             if (typeof enabled !== 'boolean') {
                 throw new Error('Invalid devMode value; expected boolean.');
             }

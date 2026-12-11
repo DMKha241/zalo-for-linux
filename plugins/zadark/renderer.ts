@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ZaDark <-> Zalo Two-Way Theme Synchronization
  * Injected into the renderer process when ZaDark is active.
@@ -17,14 +16,35 @@
     const ZADARK_KEY = '@ZaDark:THEME';
     const ZALO_KEY = 'za_theme';
 
+    interface ThemeManager {
+        updateThemeSetting?(value: number): void;
+        getThemeSetting?(): { theme_setting?: number } | null;
+    }
+
+    interface ThemeEmitter {
+        on(event: unknown, listener: (config: { theme_setting?: number } | null) => void): void;
+    }
+
+    interface ThemeConstants {
+        THEME_LISTENER_EVENTS?: { SETTING_UPDATED?: unknown };
+        THEME_SETTING_OPT?: unknown;
+    }
+
+    interface WebpackRuntime {
+        c?: Record<string, { exports?: Record<string, unknown> }>;
+        m?: Record<string, unknown>;
+        (id: string | number): Record<string, unknown>;
+    }
+
     let isSyncing = false;
-    let themeManagerInstance = null;
-    let themeConstants = null;
-    let themeEmitterInstance = null;
+    let themeManagerInstance: ThemeManager | null = null;
+    let themeConstants: ThemeConstants | null = null;
+    let themeEmitterInstance: ThemeEmitter | null = null;
 
-    const origSetItem = localStorage.setItem.bind(localStorage);
+    const origSetItem: (key: string, value: string) => void =
+        localStorage.setItem.bind(localStorage);
 
-    function mapZaDarkToZalo(zadarkTheme) {
+    function mapZaDarkToZalo(zadarkTheme: string): number {
         switch (zadarkTheme) {
             case 'light':
                 return 0; // THEME_SETTING_OPT.LIGHT
@@ -37,7 +57,7 @@
         }
     }
 
-    function mapZaloToZaDark(zaloOpt) {
+    function mapZaloToZaDark(zaloOpt: unknown): string {
         switch (zaloOpt) {
             case 0:
                 return 'light';
@@ -50,7 +70,7 @@
         }
     }
 
-    function updateZaDarkUI(targetTheme) {
+    function updateZaDarkUI(targetTheme: string): void {
         try {
             const isSystemDark =
                 window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -58,7 +78,7 @@
                 targetTheme === 'auto' ? (isSystemDark ? 'dark' : 'light') : targetTheme;
             document.documentElement.setAttribute('data-zadark-theme', effectiveTheme);
 
-            const radio = document.querySelector(
+            const radio = document.querySelector<HTMLInputElement>(
                 '#js-radio-input-theme input[value="' + targetTheme + '"]',
             );
             if (radio && !radio.checked) {
@@ -67,14 +87,15 @@
         } catch (_) {}
     }
 
-    function syncZaDarkToZalo(zadarkTheme) {
+    function syncZaDarkToZalo(zadarkTheme: string): void {
         if (isSyncing) return;
         const targetZaloOpt = mapZaDarkToZalo(zadarkTheme);
         isSyncing = true;
         try {
             if (
                 themeManagerInstance &&
-                typeof themeManagerInstance.updateThemeSetting === 'function'
+                typeof themeManagerInstance.updateThemeSetting === 'function' &&
+                typeof themeManagerInstance.getThemeSetting === 'function'
             ) {
                 const cur = themeManagerInstance.getThemeSetting();
                 if (!cur || cur.theme_setting !== targetZaloOpt) {
@@ -106,7 +127,7 @@
         }
     }
 
-    function syncZaloToZaDark(zaloOpt) {
+    function syncZaloToZaDark(zaloOpt: unknown): void {
         if (isSyncing || typeof zaloOpt === 'undefined') return;
         const targetZaDark = mapZaloToZaDark(zaloOpt);
         const curZaDark = localStorage.getItem(ZADARK_KEY);
@@ -124,7 +145,7 @@
     }
 
     // Intercept localStorage.setItem to catch any ZaDark or direct Zalo storage theme change
-    localStorage.setItem = function (key, value) {
+    localStorage.setItem = function (key: string, value: string): void {
         origSetItem(key, value);
         if (key === ZADARK_KEY && !isSyncing) {
             syncZaDarkToZalo(value);
@@ -142,19 +163,16 @@
     document.addEventListener(
         'change',
         function (e) {
-            if (
-                e.target &&
-                e.target.name === 'theme' &&
-                e.target.closest('#js-radio-input-theme')
-            ) {
-                if (!isSyncing) syncZaDarkToZalo(e.target.value);
+            const target = e.target as HTMLInputElement | null;
+            if (target && target.name === 'theme' && target.closest('#js-radio-input-theme')) {
+                if (!isSyncing) syncZaDarkToZalo(target.value);
             }
         },
         true,
     );
 
     // Align initial theme
-    function alignInitialTheme() {
+    function alignInitialTheme(): void {
         const zadarkTheme = localStorage.getItem(ZADARK_KEY);
         const zaloConfStr = localStorage.getItem(ZALO_KEY);
         let zaloSetting = null;
@@ -168,7 +186,8 @@
             const targetZaloOpt = mapZaDarkToZalo(zadarkTheme);
             if (
                 themeManagerInstance &&
-                typeof themeManagerInstance.updateThemeSetting === 'function'
+                typeof themeManagerInstance.updateThemeSetting === 'function' &&
+                typeof themeManagerInstance.getThemeSetting === 'function'
             ) {
                 const cur = themeManagerInstance.getThemeSetting();
                 if (!cur || cur.theme_setting !== targetZaloOpt) {
@@ -188,7 +207,11 @@
     }
 
     // Hook Webpack to get Zalo theme modules dynamically via Signature Scanning
-    function findThemeModules(req) {
+    function findThemeModules(req: WebpackRuntime): {
+        tm: ThemeManager | null;
+        emitter: ThemeEmitter | null;
+        constants: ThemeConstants | null;
+    } {
         let tm = null;
         let emitter = null;
         let constants = null;
@@ -199,7 +222,7 @@
                 const exp = req.c[id] && req.c[id].exports;
                 if (!exp) continue;
 
-                const candidateTM = exp.a || exp.default || exp;
+                const candidateTM = (exp.a || exp.default || exp) as ThemeManager;
                 if (
                     !tm &&
                     candidateTM &&
@@ -210,10 +233,12 @@
                 }
 
                 if (!constants && (exp.THEME_LISTENER_EVENTS || exp.THEME_SETTING_OPT)) {
-                    constants = exp;
+                    constants = exp as ThemeConstants;
                 }
 
-                const candidateEmitter = exp.b || exp.default || exp;
+                const candidateEmitter = (exp.b || exp.default || exp) as ThemeEmitter & {
+                    emit?(...args: unknown[]): unknown;
+                };
                 if (
                     !emitter &&
                     candidateEmitter &&
@@ -222,7 +247,7 @@
                 ) {
                     if (
                         exp.a &&
-                        (exp.a.SETTING_UPDATED ||
+                        ((exp.a as { SETTING_UPDATED?: unknown }).SETTING_UPDATED ||
                             (constants && exp.a === constants.THEME_LISTENER_EVENTS))
                     ) {
                         emitter = candidateEmitter;
@@ -235,21 +260,21 @@
         if (req && req.m && (!tm || !emitter || !constants)) {
             for (const id in req.m) {
                 try {
-                    const src = req.m[id].toString();
+                    const src = String(req.m[id]);
                     if (
                         !tm &&
                         src.includes('updateThemeSetting') &&
                         src.includes('getThemeSetting')
                     ) {
                         const mod = req(id);
-                        tm = mod?.a || mod?.default || mod;
+                        tm = (mod?.a || mod?.default || mod) as ThemeManager;
                     }
                     if (
                         !constants &&
                         src.includes('THEME_LISTENER_EVENTS') &&
                         src.includes('THEME_SETTING_OPT')
                     ) {
-                        constants = req(id);
+                        constants = req(id) as ThemeConstants;
                     }
                     if (
                         !emitter &&
@@ -258,7 +283,7 @@
                         src.includes('.emitter')
                     ) {
                         const mod = req(id);
-                        emitter = mod?.b || mod?.default || mod;
+                        emitter = (mod?.b || mod?.default || mod) as ThemeEmitter;
                     }
                 } catch (_) {}
             }
@@ -267,9 +292,10 @@
         return { tm, emitter, constants };
     }
 
-    function setupThemeManager(req) {
+    function setupThemeManager(req: unknown): boolean {
+        const runtime = req as WebpackRuntime;
         try {
-            const { tm, emitter, constants } = findThemeModules(req);
+            const { tm, emitter, constants } = findThemeModules(runtime);
             if (!tm) return false;
 
             themeManagerInstance = tm;
@@ -278,8 +304,8 @@
 
             if (themeEmitterInstance && themeConstants && themeConstants.THEME_LISTENER_EVENTS) {
                 themeEmitterInstance.on(
-                    themeConstants.THEME_LISTENER_EVENTS.SETTING_UPDATED,
-                    function (newConf) {
+                    themeConstants.THEME_LISTENER_EVENTS?.SETTING_UPDATED,
+                    function (newConf: { theme_setting?: number } | null) {
                         if (newConf && typeof newConf.theme_setting !== 'undefined') {
                             syncZaloToZaDark(newConf.theme_setting);
                         }
@@ -294,7 +320,7 @@
         }
     }
 
-    function hookWebpack() {
+    function hookWebpack(): void {
         if (window.__webpack_require__ && setupThemeManager(window.__webpack_require__)) {
             return;
         }
@@ -307,7 +333,11 @@
                     window.webpackJsonp.push([
                         ['__zadark_sync_hook__'],
                         {
-                            __zadark_sync_hook__: function (module, exports, req) {
+                            __zadark_sync_hook__: function (
+                                _module: unknown,
+                                _exports: unknown,
+                                req: WebpackRuntime,
+                            ) {
                                 window.__webpack_require__ = req;
                                 if (setupThemeManager(req)) {
                                     hooked = true;
@@ -343,7 +373,9 @@
         if (radioContainer) {
             const current = localStorage.getItem(ZADARK_KEY);
             if (current) {
-                const radio = radioContainer.querySelector('input[value="' + current + '"]');
+                const radio = radioContainer.querySelector<HTMLInputElement>(
+                    'input[value="' + current + '"]',
+                );
                 if (radio && !radio.checked) {
                     radio.checked = true;
                 }
@@ -354,7 +386,9 @@
 
     // Sync system dark/light changes when in auto/system mode
     if (window.matchMedia) {
-        window.matchMedia('(prefers-color-scheme: dark)').addListener(function (event) {
+        window.matchMedia('(prefers-color-scheme: dark)').addListener(function (
+            event: MediaQueryListEvent,
+        ) {
             const zadarkTheme = localStorage.getItem(ZADARK_KEY);
             if (zadarkTheme === 'auto') {
                 document.documentElement.setAttribute(

@@ -15,6 +15,7 @@ const root = require('../scripts/utils/paths').ROOT;
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 const dictionary = JSON.parse(read('plugins/offline/locale.json'));
 const renderer = read('plugins/offline/renderer.ts');
+const rendererRuntime = read('build/plugins/offline/renderer.js');
 const main = read('plugins/offline/index.ts');
 
 describe('Offline renderer and language integration', () => {
@@ -61,7 +62,7 @@ describe('Offline renderer and language integration', () => {
                     "'use strict';\nwindow.__zaloLinuxOfflineMessages = " +
                         JSON.stringify(dictionary.messages) +
                         ';\n' +
-                        renderer,
+                        rendererRuntime,
                 ),
         );
     });
@@ -218,7 +219,7 @@ describe('Offline renderer and language integration', () => {
             Math,
         };
 
-        vm.runInNewContext(renderer, context, { filename: 'plugins/offline/renderer.js' });
+        vm.runInNewContext(rendererRuntime, context, { filename: 'plugins/offline/renderer.js' });
         await window.__zaloOffline.fetchLoginInfo(
             async () => {
                 throw new Error('network request must not run while offline');

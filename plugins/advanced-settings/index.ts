@@ -11,7 +11,61 @@ const {
     createError,
 } = require('./store');
 
-function register({ app, ipcMain, dialog, devMode, appDir }) {
+interface AdvancedContents {
+    getURL(): string;
+    executeJavaScript(source: string, userGesture?: boolean): Promise<unknown>;
+    on(event: string, listener: () => void): unknown;
+    mainFrame: unknown;
+}
+
+interface AdvancedEvent {
+    sender: AdvancedContents;
+    senderFrame: unknown;
+}
+
+interface AdvancedWindow {
+    isDestroyed(): boolean;
+    webContents: AdvancedContents;
+    on(event: string, listener: (...args: never[]) => void): unknown;
+}
+
+interface AdvancedApp {
+    getPath(name: 'userData'): string;
+    getAppPath?(): string;
+    on(
+        event: 'browser-window-created',
+        listener: (event: unknown, win: AdvancedWindow) => void,
+    ): unknown;
+}
+
+interface AdvancedDialog {
+    showOpenDialog(
+        window: unknown,
+        options: Record<string, unknown>,
+    ): Promise<{ canceled: boolean; filePaths: string[] }>;
+}
+
+interface AdvancedDevMode {
+    getStatus(): Record<string, unknown>;
+    setEnabled(enabled: unknown): unknown;
+}
+
+interface AdvancedIpcMain {
+    handle(
+        channel: string,
+        listener: (event: AdvancedEvent, ...args: unknown[]) => unknown,
+    ): unknown;
+}
+
+interface AdvancedContext {
+    app: AdvancedApp;
+    ipcMain?: AdvancedIpcMain;
+    dialog: AdvancedDialog;
+    devMode: AdvancedDevMode;
+    appDir?: string;
+}
+
+function register({ app, ipcMain, dialog, devMode, appDir }: AdvancedContext) {
     const store = createStore(app.getPath('userData'));
     if (
         !devMode ||
@@ -20,16 +74,16 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
     ) {
         throw new Error('Advanced Settings requires the Dev Mode plugin.');
     }
-    let mainWindow = null;
-    let currentLocale = 'vi';
-    let setKeepRecalledHandler = null;
-    let userscriptsHandler = null;
+    let mainWindow: AdvancedWindow | null = null;
+    let currentLocale: 'vi' | 'en' = 'vi';
+    let setKeepRecalledHandler: ((enabled: unknown) => unknown) | null = null;
+    let userscriptsHandler: ((method: string, args: unknown[]) => unknown) | null = null;
 
     function getWindow() {
         return mainWindow;
     }
 
-    function assertSender(event) {
+    function assertSender(event: AdvancedEvent): void {
         if (
             !mainWindow ||
             mainWindow.isDestroyed() ||
@@ -41,38 +95,51 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
         }
     }
 
-    function assertManagerSender(event) {
+    function assertManagerSender(event: AdvancedEvent): void {
         assertSender(event);
     }
 
     const devicePrefsPath = path.join(app.getPath('userData'), 'zcall-devices.json');
     function readDeviceBackends() {
         try {
-            const saved = JSON.parse(fs.readFileSync(devicePrefsPath, 'utf8'));
+            const saved = JSON.parse(fs.readFileSync(devicePrefsPath, 'utf8')) as Record<
+                string,
+                unknown
+            >;
+            const camera = saved.cameraBackend;
+            const audio = saved.audioBackend;
             return {
-                cameraBackend: ['auto', 'v4l2', 'pipewire', 'portal'].includes(saved.cameraBackend)
-                    ? saved.cameraBackend
-                    : 'auto',
-                audioBackend: ['auto', 'pulse', 'pipewire'].includes(saved.audioBackend)
-                    ? saved.audioBackend
-                    : 'auto',
+                cameraBackend:
+                    typeof camera === 'string' &&
+                    ['auto', 'v4l2', 'pipewire', 'portal'].includes(camera)
+                        ? camera
+                        : 'auto',
+                audioBackend:
+                    typeof audio === 'string' && ['auto', 'pulse', 'pipewire'].includes(audio)
+                        ? audio
+                        : 'auto',
             };
         } catch {
             return { cameraBackend: 'auto', audioBackend: 'auto' };
         }
     }
 
-    function saveDeviceBackends(cameraBackend, audioBackend) {
+    function saveDeviceBackends(cameraBackend: unknown, audioBackend: unknown) {
         if (
+            typeof cameraBackend !== 'string' ||
+            typeof audioBackend !== 'string' ||
             !['auto', 'v4l2', 'pipewire', 'portal'].includes(cameraBackend) ||
             !['auto', 'pulse', 'pipewire'].includes(audioBackend)
         ) {
             throw createError(ERROR_CODES.INVALID_VALUE);
         }
         fs.mkdirSync(path.dirname(devicePrefsPath), { recursive: true });
-        let current = {};
+        let current: Record<string, unknown> = {};
         try {
-            const saved = JSON.parse(fs.readFileSync(devicePrefsPath, 'utf8'));
+            const saved = JSON.parse(fs.readFileSync(devicePrefsPath, 'utf8')) as Record<
+                string,
+                unknown
+            >;
             if (saved && typeof saved === 'object' && !Array.isArray(saved)) current = saved;
         } catch {
             /* A missing or malformed preference file uses defaults. */
@@ -84,7 +151,7 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
         return { cameraBackend, audioBackend };
     }
 
-    function dispatchRpc(method, args) {
+    function dispatchRpc(method: string, args: unknown[]): unknown {
         switch (method) {
             case 'get':
                 return {
@@ -116,7 +183,7 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
                     throw new Error('Userscripts manager unavailable.');
                 return userscriptsHandler(method, args);
             case 'pickSound':
-                return pickSound(args[0]);
+                return pickSound(args[0] as string);
             case 'previewSound': {
                 store.validateKind(args[0]);
                 const validated = store.validatePath(args[1]);
@@ -128,7 +195,7 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
     }
 
     if (ipcMain && typeof ipcMain.handle === 'function') {
-        ipcMain.handle('linux-settings:get', (event) => {
+        ipcMain.handle('linux-settings:get', (event: AdvancedEvent) => {
             assertSender(event);
             return dispatchRpc('get', []);
         });
@@ -140,14 +207,14 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
             'linux-settings:preview-sound': 'previewSound',
         };
         for (const [channel, method] of Object.entries(channels)) {
-            ipcMain.handle(channel, (event, ...args) => {
+            ipcMain.handle(channel, (event: AdvancedEvent, ...args: unknown[]) => {
                 assertSender(event);
                 return dispatchRpc(method, args);
             });
         }
     }
 
-    async function pickSound(kind) {
+    async function pickSound(kind: string): Promise<string | null> {
         store.validateKind(kind);
         const result = await dialog.showOpenDialog(mainWindow, {
             title: translate(kind === 'ringtone' ? 'chooseRingtone' : 'chooseRingback'),
@@ -179,14 +246,51 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
             .catch(() => {});
     }
 
-    const menuScript = fs.readFileSync(path.join(__dirname, 'inject-menu.js'), 'utf8');
-    const localeMessages = require('./locale.json').messages;
-    const menuMessages = JSON.stringify({
-        ...localeMessages,
-        ...require('../userscripts/locale.json').messages,
-    });
-    const translate = (key) => {
-        const entry = localeMessages['advanced-settings.' + key];
+    let localeMessages: Record<string, { vi: string; en: string }> | null = null;
+    let coreScript: string | null = null;
+    let panelScript: string | null = null;
+    let menuMessages: string | null = null;
+    const panelInjected = new WeakSet<object>();
+
+    function getLocaleMessages(): Record<string, { vi: string; en: string }> {
+        if (localeMessages === null) localeMessages = require('./locale.json').messages;
+        return localeMessages as Record<string, { vi: string; en: string }>;
+    }
+
+    // The early script only registers the Settings menu slot. The 47 KB panel
+    // is read and injected when the user actually opens Settings.
+    function getMenuMessages(): string {
+        if (menuMessages === null) {
+            menuMessages = JSON.stringify({
+                ...getLocaleMessages(),
+                ...require('../userscripts/locale.json').messages,
+            });
+        }
+        return menuMessages;
+    }
+
+    function getCorePayload(): string {
+        if (coreScript === null) {
+            coreScript = fs.readFileSync(path.join(__dirname, 'inject-menu-core.js'), 'utf8');
+        }
+        // The early slot only needs its title; the full locale/userscripts
+        // dictionary is added with the panel on first Settings open.
+        const entry = getLocaleMessages()['advanced-settings.menu.open'];
+        const coreMessages = JSON.stringify({ 'advanced-settings.menu.open': entry });
+        return 'window.__zaloAdvancedSettingsMessages = ' + coreMessages + ';\n' + coreScript;
+    }
+
+    function getPanelPayload(): string {
+        if (panelScript === null) {
+            panelScript = fs.readFileSync(path.join(__dirname, 'inject-menu.js'), 'utf8');
+        }
+        const script = panelScript as string;
+        panelScript = null;
+        return 'window.__zaloAdvancedSettingsMessages = ' + getMenuMessages() + ';\n' + script;
+    }
+
+    const translate = (key: string): string => {
+        const entry = getLocaleMessages()['advanced-settings.' + key];
         return entry ? entry[currentLocale] : key;
     };
     const zaloAppDir =
@@ -200,7 +304,7 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
     const allowedZaloPages = new Set(
         ['index.html', 'child.html'].map((file) => path.resolve(zaloAppDir, 'pc-dist', file)),
     );
-    const isZaloPageUrl = (url) => {
+    const isZaloPageUrl = (url: string): boolean => {
         try {
             const parsed = new URL(url);
             return (
@@ -212,9 +316,42 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
             return false;
         }
     };
-    app.on('browser-window-created', (_event, win) => {
+    function injectCore(win: AdvancedWindow): void {
+        if (win.isDestroyed()) return;
+        let payload;
+        try {
+            payload = getCorePayload();
+        } catch (error) {
+            console.error('[advanced-settings] Cannot read menu core:', (error as Error).message);
+            return;
+        }
+        win.webContents.executeJavaScript(payload, true).catch((error: unknown) => {
+            console.error('[advanced-settings] Cannot inject menu core:', (error as Error).message);
+        });
+    }
+
+    function injectPanel(win: AdvancedWindow): void {
+        if (win.isDestroyed() || panelInjected.has(win.webContents)) return;
+        let payload;
+        try {
+            payload = getPanelPayload();
+        } catch (error) {
+            console.error('[advanced-settings] Cannot read menu panel:', (error as Error).message);
+            return;
+        }
+        panelInjected.add(win.webContents);
+        win.webContents.executeJavaScript(payload, true).catch((error: unknown) => {
+            panelInjected.delete(win.webContents);
+            console.error(
+                '[advanced-settings] Cannot inject menu panel:',
+                (error as Error).message,
+            );
+        });
+    }
+
+    app.on('browser-window-created', (_event: unknown, win: AdvancedWindow) => {
         const isZaloPage = () => isZaloPageUrl(win.webContents.getURL());
-        win.on('page-title-updated', (event, title) => {
+        win.on('page-title-updated', (event: { preventDefault(): void }, title: string) => {
             if (!isZaloPage()) return;
             if (title === 'LINUX_ADVANCED_SETTINGS_TRIGGER') {
                 event.preventDefault();
@@ -225,6 +362,14 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
             if (title === 'LINUX_ADVANCED_SETTINGS_CLOSE' && mainWindow === win) {
                 event.preventDefault();
                 closeEmbedded();
+                return;
+            }
+            if (
+                title === 'LINUX_ADVANCED_SETTINGS_LOAD_PANEL' &&
+                isZaloPageUrl(win.webContents.getURL())
+            ) {
+                event.preventDefault();
+                injectPanel(win);
                 return;
             }
             if (title.startsWith('LINUX_ADVANCED_SETTINGS_RPC:') && mainWindow === win) {
@@ -238,7 +383,12 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
                 Promise.resolve()
                     .then(() => win.webContents.executeJavaScript(takeRequest, true))
                     .then(
-                        (request) => {
+                        (value: unknown) => {
+                            const request = value as {
+                                id?: string;
+                                method?: string;
+                                args?: unknown[];
+                            } | null;
                             if (
                                 !request ||
                                 request.id !== id ||
@@ -254,27 +404,32 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
                                 };
                             }
                             return Promise.resolve()
-                                .then(() => dispatchRpc(request.method, request.args))
+                                .then(() =>
+                                    dispatchRpc(
+                                        request.method as string,
+                                        request.args as unknown[],
+                                    ),
+                                )
                                 .then(
                                     (result) => ({ id, result }),
-                                    (error) => ({
+                                    (error: unknown) => ({
                                         id,
                                         error: {
-                                            message: String((error && error.message) || error),
-                                            code: (error && error.code) || null,
+                                            message: String((error as Error)?.message || error),
+                                            code: (error as { code?: string })?.code || null,
                                         },
                                     }),
                                 );
                         },
-                        (error) => ({
+                        (error: unknown) => ({
                             id,
                             error: {
-                                message: String((error && error.message) || error),
-                                code: (error && error.code) || null,
+                                message: String((error as Error)?.message || error),
+                                code: (error as { code?: string })?.code || null,
                             },
                         }),
                     )
-                    .then((response) => {
+                    .then((response: unknown) => {
                         if (win.isDestroyed()) return;
                         win.webContents
                             .executeJavaScript(
@@ -303,15 +458,12 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
                 mainWindow.isDestroyed()
             )
                 mainWindow = win;
-            const localizedMenuScript =
-                'window.__zaloAdvancedSettingsMessages = ' + menuMessages + ';\n' + menuScript;
-            win.webContents.executeJavaScript(localizedMenuScript, true).catch((error) => {
-                console.error('[advanced-settings] Cannot inject menu:', error.message);
-            });
+            panelInjected.delete(win.webContents);
+            injectCore(win);
         });
     });
 
-    function setLocale(locale) {
+    function setLocale(locale: string): boolean {
         if (locale !== 'vi' && locale !== 'en') return false;
         currentLocale = locale;
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -334,14 +486,21 @@ function register({ app, ipcMain, dialog, devMode, appDir }) {
         assertManagerSender,
         store,
         setLocale,
-        setKeepRecalledHandler: (handler) => {
+        setKeepRecalledHandler: (handler: (enabled: unknown) => unknown) => {
             setKeepRecalledHandler = handler;
         },
-        setUserscriptsHandler: (handler) => {
+        setUserscriptsHandler: (handler: (method: string, args: unknown[]) => unknown) => {
             userscriptsHandler = handler;
         },
-        onLanguageUpdateRequest: (request) =>
-            request && request.type === 'LANGUAGE_UPDATE_REQUEST' && setLocale(request.locale),
+        onLanguageUpdateRequest: (request: unknown) => {
+            const update = request as { type?: unknown; locale?: unknown } | null;
+            return (
+                !!update &&
+                update.type === 'LANGUAGE_UPDATE_REQUEST' &&
+                typeof update.locale === 'string' &&
+                setLocale(update.locale)
+            );
+        },
     };
 }
 

@@ -1,4 +1,3 @@
-// @ts-nocheck
 'use strict';
 
 const fs = require('fs');
@@ -6,7 +5,52 @@ const path = require('path');
 const { fileURLToPath } = require('url');
 const { createStore, sessionKey } = require('./store');
 
-function resolvePagePath(filePath) {
+interface OfflineCookie {
+    name?: unknown;
+    value?: unknown;
+    httpOnly?: unknown;
+    secure?: unknown;
+    domain?: unknown;
+}
+
+interface OfflineWebContents {
+    mainFrame: unknown;
+    session: {
+        cookies: {
+            get(filter: { name: string }): Promise<OfflineCookie[]>;
+        };
+    };
+    on(event: string, listener: (...args: never[]) => void): unknown;
+    once(event: string, listener: (...args: never[]) => void): unknown;
+    removeListener(event: string, listener: (...args: never[]) => void): unknown;
+    reloadIgnoringCache(): void;
+}
+
+interface OfflineIpcEvent {
+    sender: OfflineWebContents;
+    senderFrame: { url: string } | null;
+    returnValue?: unknown;
+}
+
+interface OfflineApp {
+    getPath(name: 'userData'): string;
+}
+
+interface OfflineIpcMain {
+    on(channel: string, listener: (event: OfflineIpcEvent, ...args: unknown[]) => void): unknown;
+    handle(
+        channel: string,
+        listener: (event: OfflineIpcEvent, ...args: unknown[]) => Promise<unknown>,
+    ): unknown;
+}
+
+interface OfflineContext {
+    app: OfflineApp;
+    ipcMain: OfflineIpcMain;
+    appDir: string;
+}
+
+function resolvePagePath(filePath: string): string {
     const resolved = path.resolve(filePath);
     try {
         return fs.realpathSync(resolved);
@@ -15,7 +59,7 @@ function resolvePagePath(filePath) {
     }
 }
 
-function register({ app, ipcMain, appDir }) {
+function register({ app, ipcMain, appDir }: OfflineContext): void {
     const store = createStore(app.getPath('userData'));
     const pages = new Set(
         ['index.html', 'login.html'].map((name) =>
@@ -37,7 +81,7 @@ function register({ app, ipcMain, appDir }) {
     let generation = 0;
     let offlineActive = false;
 
-    function assertSender(event, allowedPages = pages) {
+    function assertSender(event: OfflineIpcEvent, allowedPages: Set<string> = pages): void {
         const frame = event && event.senderFrame;
         if (!frame || frame !== event.sender.mainFrame) {
             console.warn('[offline] Rejected IPC request from a non-main frame');
@@ -60,26 +104,26 @@ function register({ app, ipcMain, appDir }) {
         }
     }
 
-    function getRenderer(event) {
+    function getRenderer(event: OfflineIpcEvent): string {
         try {
             assertSender(event);
             return rendererSource;
         } catch (error) {
-            console.warn('[offline] Renderer source request rejected:', error.message);
+            console.warn('[offline] Renderer source request rejected:', (error as Error).message);
             return '';
         }
     }
 
-    async function getSessionKey(contents) {
+    async function getSessionKey(contents: OfflineWebContents): Promise<Buffer | null> {
         return sessionKey(await contents.session.cookies.get({ name: 'zpw_sek' }));
     }
 
-    async function refresh(contents) {
+    async function refresh(contents: OfflineWebContents): Promise<boolean> {
         let started = false;
-        const allowUnload = (event) => event.preventDefault();
+        const allowUnload = (event: { preventDefault(): void }) => event.preventDefault();
         contents.on('will-prevent-unload', allowUnload);
         try {
-            await new Promise((resolve, reject) => {
+            await new Promise<void>((resolve, reject) => {
                 const timer = setTimeout(() => {
                     cleanup();
                     reject(new Error('Reload timed out'));
@@ -97,13 +141,24 @@ function register({ app, ipcMain, appDir }) {
                     resolve();
                 }
 
-                function failed(_event, code, message, _url, isMainFrame) {
+                function failed(
+                    _event: unknown,
+                    code: number,
+                    message: string,
+                    _url: string,
+                    isMainFrame: boolean,
+                ): void {
                     if (!isMainFrame) return;
                     cleanup();
                     reject(new Error(message || 'Reload failed: ' + code));
                 }
 
-                function navigation(_event, _url, _isInPlace, isMainFrame) {
+                function navigation(
+                    _event: unknown,
+                    _url: string,
+                    _isInPlace: boolean,
+                    isMainFrame: boolean,
+                ): void {
                     if (isMainFrame) started = true;
                 }
 
@@ -123,7 +178,11 @@ function register({ app, ipcMain, appDir }) {
         }
     }
 
-    async function handleRequest(event, action, payload) {
+    async function handleRequest(
+        event: OfflineIpcEvent,
+        action: string,
+        payload: unknown,
+    ): Promise<unknown> {
         assertSender(event);
 
         switch (action) {
@@ -154,37 +213,44 @@ function register({ app, ipcMain, appDir }) {
         }
     }
 
-    ipcMain.on('linux-offline:active', (event, active) => {
+    ipcMain.on('linux-offline:active', (event: OfflineIpcEvent, active: unknown) => {
         try {
             assertSender(event);
             offlineActive = active === true;
         } catch (error) {
-            console.warn('[offline] Rejected offline-state report:', error.message);
+            console.warn('[offline] Rejected offline-state report:', (error as Error).message);
         }
     });
 
-    ipcMain.on('linux-offline:is-active', (event) => {
+    ipcMain.on('linux-offline:is-active', (event: OfflineIpcEvent) => {
         try {
             assertSender(event, statePages);
             event.returnValue = offlineActive;
         } catch (error) {
-            console.warn('[offline] Rejected shared-worker state request:', error.message);
+            console.warn(
+                '[offline] Rejected shared-worker state request:',
+                (error as Error).message,
+            );
             event.returnValue = false;
         }
     });
 
-    ipcMain.on('linux-offline:renderer', (event) => {
+    ipcMain.on('linux-offline:renderer', (event: OfflineIpcEvent) => {
         event.returnValue = getRenderer(event);
     });
 
-    ipcMain.handle('linux-offline:request', async (event, action, payload) => {
-        try {
-            return await handleRequest(event, action, payload);
-        } catch (error) {
-            console.error('[offline] ' + String(action) + ' request failed:', error);
-            throw error;
-        }
-    });
+    ipcMain.handle(
+        'linux-offline:request',
+        async (event: OfflineIpcEvent, action: unknown, payload: unknown) => {
+            if (typeof action !== 'string') throw new Error('Unsupported offline action');
+            try {
+                return await handleRequest(event, action, payload);
+            } catch (error) {
+                console.error('[offline] ' + String(action) + ' request failed:', error);
+                throw error;
+            }
+        },
+    );
 
     console.info('[offline] Plugin registered; IPC bridge is ready');
 }

@@ -8,11 +8,21 @@ const {
     screen,
     dialog,
 } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+// Reuse V8's compiled code for the 5 MB Zalo main bundle and plugin modules on
+// later launches; first launch writes the cache.
+try {
+    const { enableCompileCache } = require('node:module');
+    if (typeof enableCompileCache === 'function') {
+        const cacheRoot = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+        enableCompileCache(path.join(cacheRoot, 'zalo-for-linux'));
+    }
+} catch (_) {}
 const { registerMainTransport } = require('./plugins/language-core/main-transport');
 const { buildTrayMenuTemplate } = require('./plugins/tray-menu');
 const deepLink = require('./plugins/deep-link');
-const path = require('path');
-const fs = require('fs');
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -23,6 +33,14 @@ const appDir = fs.existsSync(path.join(__dirname, '..', 'app'))
     : path.join(path.dirname(process.execPath), 'app');
 
 const iconPath = path.join(appDir, 'pc-dist', 'favicon-512x512.png');
+let cachedIcon: ReturnType<typeof nativeImage.createFromPath> | null | undefined;
+
+function getWindowIcon() {
+    if (cachedIcon === undefined) {
+        cachedIcon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : null;
+    }
+    return cachedIcon;
+}
 
 const MAIN_BUNDLE = path.join(appDir, 'main-dist', 'main.js');
 const REQUIRED_APP_MARKERS = [
@@ -31,7 +49,10 @@ const REQUIRED_APP_MARKERS = [
 ];
 if (
     fs.existsSync(MAIN_BUNDLE) &&
-    !REQUIRED_APP_MARKERS.every((marker) => fs.readFileSync(MAIN_BUNDLE, 'utf8').includes(marker))
+    !(() => {
+        const bundle = fs.readFileSync(MAIN_BUNDLE);
+        return REQUIRED_APP_MARKERS.every((marker) => bundle.includes(marker));
+    })()
 ) {
     throw new Error(
         'Zalo for Linux: app/ is missing Linux patches (codesign guard / native call engine).\n' +
@@ -188,6 +209,9 @@ function showMainWindow() {
     }
 }
 
+let trayMenu = null;
+let trayMenuKey = null;
+
 function updateTrayVisibilityMenu() {
     if (!tray) return;
     const visible = Boolean(
@@ -196,12 +220,24 @@ function updateTrayVisibilityMenu() {
         mainWindow.isVisible() &&
         !mainWindow.isMinimized(),
     );
-    const contextMenu = Menu.buildFromTemplate(
+    const devModeItems = devMode ? devMode.getTrayMenuItems() : [];
+    const menuKey =
+        String(trayLocale) +
+        '\0' +
+        String(visible) +
+        '\0' +
+        devModeItems.map((item) => item.label).join('\0');
+    if (trayMenu && trayMenuKey === menuKey) {
+        tray.setContextMenu(trayMenu);
+        return;
+    }
+    trayMenuKey = menuKey;
+    trayMenu = Menu.buildFromTemplate(
         buildTrayMenuTemplate({
             locale: trayLocale,
             visible,
             // Dev Mode owns these items. Pass them through without inspection or mutation.
-            devModeItems: devMode ? devMode.getTrayMenuItems() : [],
+            devModeItems,
             onToggleVisibility: () => {
                 if (
                     mainWindow &&
@@ -225,7 +261,7 @@ function updateTrayVisibilityMenu() {
             },
         }),
     );
-    tray.setContextMenu(contextMenu);
+    tray.setContextMenu(trayMenu);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,9 +302,8 @@ app.on('second-instance', (_evt, commandLine) => {
 
 app.on('browser-window-created', (_evt, win) => {
     try {
-        if (fs.existsSync(iconPath)) {
-            win.setIcon(iconPath);
-        }
+        const icon = getWindowIcon();
+        if (icon) win.setIcon(icon);
 
         win.setMenuBarVisibility(false);
         if (win.removeMenu) win.removeMenu();
@@ -347,9 +382,10 @@ app.once('ready', () => {
 
     trayHost.init();
 
-    if (fs.existsSync(iconPath)) {
+    const trayIcon = getWindowIcon();
+    if (trayIcon) {
         try {
-            tray = new Tray(iconPath);
+            tray = new Tray(trayIcon);
             tray.setToolTip('Zalo');
             tray.on('click', showMainWindow);
             tray.on('double-click', showMainWindow);

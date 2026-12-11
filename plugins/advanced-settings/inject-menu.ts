@@ -1,22 +1,66 @@
-// @ts-nocheck
+// Zalo bundles its own React components and IPC payload shapes. Those
+// vendor-owned callback values stay behind one explicit dynamic alias instead
+// of being guessed; plugin-owned data is typed normally.
+type Dynamic = any;
+
 (function () {
     'use strict';
-    if (window.__zaloAdvancedMenuInstalled) return;
-    window.__zaloAdvancedMenuInstalled = true;
+    if (window.__zaloAdvancedPanelInstalled) return;
+    window.__zaloAdvancedPanelInstalled = true;
 
     const messages = window.__zaloAdvancedSettingsMessages || {};
     const userscriptMessages = window.__zaloAdvancedSettingsMessages || {};
-    let locale = (window.ZaloLanguage && window.ZaloLanguage.getLocale()) || 'vi';
-    let unregisterLanguagePlugin = null;
+    let locale: 'vi' | 'en' = (window.ZaloLanguage && window.ZaloLanguage.getLocale()) || 'vi';
+    interface PreviewAudio {
+        pause(): void;
+        addEventListener(event: string, listener: () => void): void;
+        removeEventListener(event: string, listener: () => void): void;
+        removeAttribute(name: string): void;
+        load(): void;
+    }
+
+    interface PendingRpcResponse {
+        error?: { message?: string; code?: unknown };
+        result?: unknown;
+    }
+
+    interface ConfirmManager {
+        openConfirm(options: Record<string, unknown>): unknown;
+        isVisible(identity: { windowId: string; name: string }): boolean;
+        closeConfirm(identity: { windowId: string; name: string }): void;
+        on(
+            event: string,
+            identity: { windowId: string; name: string },
+            listener: () => void,
+        ): unknown;
+    }
+
+    interface NativeComponents {
+        Button: unknown;
+        Input: unknown;
+        Toggle: unknown;
+        Select: unknown;
+        Header: unknown;
+        Scrollbar: unknown;
+        StackPage: unknown;
+        NavigationContext: unknown;
+        Section: unknown;
+        SectionContent: unknown;
+        ConfirmManagerV2: ConfirmManager | null;
+        [key: string]: unknown;
+    }
+
+    let unregisterLanguagePlugin: (() => void) | null = null;
     let rpcId = 0;
-    let rpcQueue = Promise.resolve();
-    let previewAudio = null;
-    let previewAudioCleanup = null;
-    let activePreviewId = null;
+    let rpcQueue: Promise<unknown> = Promise.resolve();
+    let previewAudio: PreviewAudio | null = null;
+    let previewAudioCleanup: (() => void) | null = null;
+    let activePreviewId: string | null = null;
     let previewGeneration = 0;
-    const pending = Object.create(null);
-    const rpcRequests = Object.create(null);
-    const native = {
+    const pending: Record<string, (response: PendingRpcResponse) => void> = Object.create(null);
+    const rpcRequests: Record<string, { id: string; method: string; args: unknown[] }> =
+        Object.create(null);
+    const native: NativeComponents = {
         Button: null,
         Input: null,
         Toggle: null,
@@ -32,21 +76,32 @@
     const USERSCRIPTS_PAGE_ID = 'advanced-settings-userscripts-manager';
     const CONFIRM_WINDOW_ID = '1';
     const CONFIRM_MODAL_NAME = 'confirm_modal';
-    let confirmCloseListenerManager = null;
-    let pendingConfirmation = null;
-    let publishNativeState = null;
-    let publishPreviewState = null;
-    let registryObserver = null;
-    const localeSubscribers = new Set();
+    interface ConfirmCloseManager {
+        on(
+            event: string,
+            identity: { windowId: string; name: string },
+            listener: () => void,
+        ): unknown;
+    }
+
+    let confirmCloseListenerManager: ConfirmCloseManager | null = null;
+    let pendingConfirmation: ((accept: boolean, notify?: boolean) => void) | null = null;
+    let publishNativeState: ((state: Record<string, unknown>) => void) | null = null;
+    let publishPreviewState: ((value: string) => void) | null = null;
+    let registryObserver: MutationObserver | null = null;
+    const localeSubscribers = new Set<(detail: unknown) => void>();
     const languageFlow = {
         getLocale: () => locale,
-        subscribe(callback) {
+        subscribe(callback: (detail: unknown) => void) {
             localeSubscribers.add(callback);
             return () => localeSubscribers.delete(callback);
         },
     };
     window.ZaloAdvancedSettingsLanguage = languageFlow;
-    window.__zaloAdvancedSetLocale = (nextLocale, metadata = {}) => {
+    window.__zaloAdvancedSetLocale = (
+        nextLocale: string,
+        metadata: Record<string, unknown> = {},
+    ) => {
         if (nextLocale !== 'vi' && nextLocale !== 'en') return false;
         locale = nextLocale;
         const detail = { locale, ...metadata };
@@ -66,22 +121,22 @@
         return true;
     };
 
-    const translate = (key, selectedLocale = locale) => {
+    const translate = (key: string, selectedLocale: 'vi' | 'en' = locale): string => {
         const core = window.ZaloLanguage;
         if (core && typeof core.translate === 'function')
             return core.translate('advanced-settings', key, selectedLocale);
         const item = messages['advanced-settings.' + key];
         return (item && item[selectedLocale]) || key;
     };
-    const translateUserscripts = (key) => {
+    const translateUserscripts = (key: string): string => {
         const item = userscriptMessages['userscripts.' + key];
         return (item && item[locale]) || key;
     };
 
-    function rpc(method, ...args) {
+    function rpc(method: string, ...args: unknown[]): Promise<unknown> {
         const task = rpcQueue.then(
             () =>
-                new Promise((resolve, reject) => {
+                new Promise<unknown>((resolve, reject) => {
                     const id = String(++rpcId);
                     // A native file chooser can stay open while the user navigates folders;
                     // timing it out would orphan the dialog and discard its eventual result.
@@ -93,14 +148,14 @@
                                   delete rpcRequests[id];
                                   reject(new Error('Advanced Settings request timed out'));
                               }, 15000);
-                    pending[id] = (response) => {
+                    pending[id] = (response: PendingRpcResponse) => {
                         if (timeout !== null) clearTimeout(timeout);
                         delete pending[id];
                         if (response.error)
                             reject(
                                 Object.assign(
-                                    new Error(response.error.message || 'Request failed'),
-                                    { code: response.error.code },
+                                    new Error(response.error?.message || 'Request failed'),
+                                    { code: response.error?.code },
                                 ),
                             );
                         else resolve(response.result);
@@ -125,8 +180,9 @@
         return request || null;
     };
     window.__zaloAdvancedReceive = (response) => {
-        if (response && typeof response.id === 'string' && pending[response.id])
-            pending[response.id](response);
+        const payload = response as { id?: string } | null;
+        if (payload && typeof payload.id === 'string' && pending[payload.id])
+            pending[payload.id](payload as PendingRpcResponse);
     };
     window.__zaloAdvancedShowPanel = () => {};
     window.__zaloAdvancedHidePanel = () => {
@@ -150,10 +206,16 @@
         else if (audio) audio.pause();
     }
 
-    function componentSource(component) {
+    const componentSourceCache = new WeakMap<object, string>();
+
+    function componentSource(component: unknown): string {
+        if (component && (typeof component === 'function' || typeof component === 'object')) {
+            const cached = componentSourceCache.get(component as object);
+            if (cached !== undefined) return cached;
+        }
         const parts = [];
         const visited = new Set();
-        const pending = [component];
+        const pending: unknown[] = [component];
         while (pending.length) {
             const part = pending.pop();
             if (!part || visited.has(part)) continue;
@@ -166,13 +228,14 @@
                     pending.push(part.prototype.render);
             }
             if (typeof part === 'object' || typeof part === 'function') {
+                const candidate = part as { render?: unknown; type?: unknown };
                 // React.memo and React.forwardRef expose the wrapped component through
                 // .type/.render. Traverse those wrappers as well as class render methods.
-                if (part.render) pending.push(part.render);
-                if (part.type) pending.push(part.type);
+                if (candidate.render) pending.push(candidate.render);
+                if (candidate.type) pending.push(candidate.type);
             }
         }
-        return parts
+        const source = parts
             .map((part) => {
                 try {
                     return Function.prototype.toString.call(part);
@@ -181,12 +244,25 @@
                 }
             })
             .join(' ');
+        if (component && (typeof component === 'function' || typeof component === 'object'))
+            componentSourceCache.set(component as object, source);
+        return source;
     }
 
-    function matchesModuleCandidate(spec, candidate) {
+    function matchesModuleCandidate(
+        spec: { match(component: unknown): boolean },
+        candidate: unknown,
+    ): boolean {
         if (!candidate) return false;
-        if (spec.match(candidate)) return true;
+        if (typeof candidate === 'function') return spec.match(candidate);
         if (typeof candidate !== 'object') return false;
+        // A memo/forwardRef wrapper is itself the component; a plain exports
+        // namespace is only a container. Skipping the container avoids walking
+        // and stringifying every export before the key loop below.
+        const wrapper = candidate as { render?: unknown; type?: unknown; $$typeof?: unknown };
+        if (wrapper.render || wrapper.type || wrapper.$$typeof) {
+            if (spec.match(candidate)) return true;
+        }
         let keys;
         try {
             keys = Object.keys(candidate);
@@ -194,31 +270,38 @@
             return false;
         }
         for (const key of keys) {
-            let component;
+            if (key === '__esModule') continue;
+            let component: unknown;
             try {
-                component = candidate[key];
+                component = (candidate as Record<string, unknown>)[key];
             } catch (_) {
                 continue;
             }
+            if (typeof component !== 'function' && (!component || typeof component !== 'object'))
+                continue;
             if (spec.match(component)) return true;
         }
         return false;
     }
 
-    function normalizeDelay(value) {
+    function normalizeDelay(value: unknown): string {
         return String(Math.round(Math.max(0, Math.min(10000, Number(value) || 0))));
     }
 
-    function setNativeInputPlaceholder(element, value) {
+    function setNativeInputPlaceholder(
+        element: { placeholder?: string } | null,
+        value: string,
+    ): void {
         if (element) element.placeholder = value;
     }
 
     function publishNative() {
         window.ZaloAdvancedSettingsNative = { ...native };
-        if (publishNativeState) Promise.resolve().then(() => publishNativeState({ ...native }));
+        const publish = publishNativeState;
+        if (publish) Promise.resolve().then(() => publish({ ...native }));
     }
 
-    function registerConfirmCloseListener(manager) {
+    function registerConfirmCloseListener(manager: ConfirmCloseManager): boolean {
         if (confirmCloseListenerManager === manager) return true;
         if (!manager || typeof manager.on !== 'function') return false;
         try {
@@ -241,19 +324,21 @@
         }
     }
 
-    function registerNativeConfirmManager(registry) {
+    function registerNativeConfirmManager(registry: {
+        registerModuleHook?(hook: Record<string, unknown>): boolean;
+    }): boolean {
         if (!registry || typeof registry.registerModuleHook !== 'function') return false;
         try {
             return registry.registerModuleHook({
                 id: 'advanced-settings-zalo-confirm-manager',
-                match: (_moduleId, exports) =>
+                match: (_moduleId: Dynamic, exports: Dynamic) =>
                     !!(
                         exports &&
                         exports.ConfirmManagerV2 &&
                         typeof exports.ConfirmManagerV2.openConfirm === 'function' &&
                         typeof exports.ConfirmManagerV2.on === 'function'
                     ),
-                transform(module) {
+                transform(module: Dynamic) {
                     const manager = module.exports && module.exports.ConfirmManagerV2;
                     if (
                         !manager ||
@@ -262,7 +347,7 @@
                     )
                         return;
                     if (!registerConfirmCloseListener(manager)) return;
-                    native.ConfirmManagerV2 = manager;
+                    native.ConfirmManagerV2 = manager as ConfirmManager;
                     publishNative();
                 },
             });
@@ -272,16 +357,26 @@
         }
     }
 
+    let nativeRegistrationRunning = false;
+    let nativeRegistrationQueued = false;
+
     function registerNativeComponents() {
         const registry = window.ZaloPluginRegistry;
         if (!registry) return false;
         registerNativeConfirmManager(registry);
         if (typeof registry.registerComponent !== 'function') return false;
-        const registrations = [
+        if (nativeRegistrationRunning) return false;
+        const registerComponent = registry.registerComponent.bind(registry);
+        nativeRegistrationRunning = true;
+        const registrations: Array<{
+            id: string;
+            key: string;
+            match(component: unknown): boolean;
+        }> = [
             {
                 id: 'advanced-settings-zalo-input',
                 key: 'Input',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('data-translate-placeholder') &&
@@ -295,7 +390,7 @@
             {
                 id: 'advanced-settings-zalo-button',
                 key: 'Button',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('z--btn--v2') &&
@@ -310,7 +405,7 @@
             {
                 id: 'advanced-settings-zalo-toggle',
                 key: 'Toggle',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('z-toggle z-toggle') &&
@@ -323,7 +418,7 @@
             {
                 id: 'advanced-settings-zalo-menu-select',
                 key: 'Select',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('z-dropdown-preview') &&
@@ -338,7 +433,7 @@
             {
                 id: 'advanced-settings-zalo-settings-header',
                 key: 'Header',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('setting-menu__header') &&
@@ -352,7 +447,7 @@
             {
                 id: 'advanced-settings-zalo-scrollbar',
                 key: 'Scrollbar',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('renderThumbVertical') &&
@@ -366,7 +461,7 @@
             {
                 id: 'advanced-settings-zalo-stack-page',
                 key: 'StackPage',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
                     return (
                         source.includes('stack-page') &&
@@ -381,9 +476,10 @@
             {
                 id: 'advanced-settings-zalo-settings-section',
                 key: 'Section',
-                match: (component) => {
+                match: (component: unknown) => {
                     const source = componentSource(component);
-                    const sectionContent = component && component.SectionContent;
+                    const sectionContent =
+                        component && (component as { SectionContent?: unknown }).SectionContent;
                     const hasSectionContent =
                         typeof sectionContent === 'function'
                             ? componentSource(sectionContent).includes('setting-section-content')
@@ -398,51 +494,93 @@
                 },
             },
         ];
+        let index = 0;
         let registered = false;
-        for (const spec of registrations) {
-            if (native[spec.key]) continue;
-            try {
-                const added = registry.registerComponent({
-                    id: spec.id,
-                    // The registry calls moduleMatch with either a webpack factory
-                    // (while discovering not-yet-loaded modules) or its exports (for
-                    // cached/already-executed modules). Match the component's behavior,
-                    // never its randomized webpack ID.
-                    moduleMatch: (_moduleId, candidate) => matchesModuleCandidate(spec, candidate),
-                    match: spec.match,
-                    wrap(component, { exports } = {}) {
-                        if (
-                            spec.key === 'Section' &&
-                            typeof component.SectionContent !== 'function'
-                        )
-                            return component;
-                        if (!native[spec.key]) {
-                            native[spec.key] = component;
-                            if (spec.key === 'StackPage' && exports && exports.b)
-                                native.NavigationContext = exports.b;
-                            if (spec.key === 'Section') {
-                                native.SectionContent = component.SectionContent;
-                            }
-                            publishNative();
-                        }
-                        return component;
-                    },
-                });
-                registered = registered || added;
-            } catch (error) {
-                console.warn('[advanced-settings] Cannot register native ' + spec.key + ':', error);
+        const mergeExisting = () => {
+            const existing = window.ZaloAdvancedSettingsNative as NativeComponents | undefined;
+            if (existing) {
+                for (const key of Object.keys(native))
+                    if (!native[key] && existing[key]) native[key] = existing[key];
+                publishNative();
             }
-        }
-        const existing = window.ZaloAdvancedSettingsNative;
-        if (existing) {
-            for (const key of Object.keys(native))
-                if (!native[key] && existing[key]) native[key] = existing[key];
-            publishNative();
-        }
+            nativeRegistrationRunning = false;
+        };
+        // Each registry.registerComponent may scan the whole webpack module
+        // cache. Bound one task to 12 ms so opening Settings stays responsive;
+        // small registries (and tests) finish in the same task.
+        const run = () => {
+            const started = Date.now();
+            while (index < registrations.length) {
+                const spec = registrations[index++];
+                if (native[spec.key]) continue;
+                try {
+                    const added = registerComponent({
+                        id: spec.id,
+                        moduleMatch: (_moduleId: unknown, candidate: unknown) =>
+                            matchesModuleCandidate(spec, candidate),
+                        match: spec.match,
+                        wrap(
+                            component: Record<string, unknown>,
+                            { exports }: { exports?: unknown } = {},
+                        ) {
+                            if (
+                                spec.key === 'Section' &&
+                                typeof (component as { SectionContent?: unknown })
+                                    .SectionContent !== 'function'
+                            )
+                                return component;
+                            if (!native[spec.key]) {
+                                native[spec.key] = component;
+                                const moduleExports = exports as { b?: unknown } | undefined;
+                                if (spec.key === 'StackPage' && moduleExports && moduleExports.b)
+                                    native.NavigationContext = moduleExports.b;
+                                if (spec.key === 'Section') {
+                                    native.SectionContent = (
+                                        component as {
+                                            SectionContent?: unknown;
+                                        }
+                                    ).SectionContent;
+                                }
+                                publishNative();
+                            }
+                            return component;
+                        },
+                    });
+                    registered = registered || added;
+                } catch (error) {
+                    console.warn(
+                        '[advanced-settings] Cannot register native ' + spec.key + ':',
+                        error,
+                    );
+                }
+                if (Date.now() - started > 12 && index < registrations.length) {
+                    setTimeout(run, 0);
+                    return;
+                }
+            }
+            mergeExisting();
+        };
+        run();
         return registered;
     }
 
-    function AdvancedSettingsPanel({ React }) {
+    function scheduleNativeComponents() {
+        if (nativeRegistrationQueued || nativeRegistrationRunning) return;
+        nativeRegistrationQueued = true;
+        const run = () => {
+            nativeRegistrationQueued = false;
+            registerNativeComponents();
+        };
+        // Discovery scans Zalo's module cache; do it while the page is idle so
+        // opening Settings paints the panel shell first.
+        if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(run, { timeout: 500 });
+        } else {
+            run();
+        }
+    }
+
+    function AdvancedSettingsPanel({ React }: Dynamic) {
         const [components, setComponents] = React.useState({ ...native });
         const [settings, setSettings] = React.useState(null);
         const [, setLocaleRevision] = React.useState(0);
@@ -458,13 +596,16 @@
         const saveVersions = React.useRef({});
         const operationLocks = React.useRef({});
         const mounted = React.useRef(false);
-        const tr = (key) => translate(key, locale);
-        const setStatus = (key, messageKey, error = false) => {
+        const tr = (key: Dynamic) => translate(key, locale);
+        const setStatus = (key: Dynamic, messageKey: Dynamic, error = false) => {
             if (mounted.current)
-                setStatuses((old) => ({ ...old, [key]: { messageKey: messageKey || '', error } }));
+                setStatuses((old: Dynamic) => ({
+                    ...old,
+                    [key]: { messageKey: messageKey || '', error },
+                }));
         };
-        const setBusy = (key, busy) => {
-            if (mounted.current) setPending((old) => ({ ...old, [key]: busy }));
+        const setBusy = (key: Dynamic, busy: Dynamic) => {
+            if (mounted.current) setPending((old: Dynamic) => ({ ...old, [key]: busy }));
         };
 
         React.useEffect(() => {
@@ -473,7 +614,7 @@
             publishPreviewState = setPreviewing;
             setComponents({ ...native });
             const unsubscribeLocale = languageFlow.subscribe(() =>
-                setLocaleRevision((revision) => revision + 1),
+                setLocaleRevision((revision: Dynamic) => revision + 1),
             );
             let active = true;
             rpc('get')
@@ -525,7 +666,7 @@
         const navigationRef = React.useRef(navigation);
         navigationRef.current = navigation;
         const renderPage = (
-            children,
+            children: Dynamic,
             pageId = 'advanced-settings',
             title = tr('soundTitle'),
             keepMounted = false,
@@ -562,6 +703,8 @@
                   )
                 : content;
         };
+        if ((nativeRegistrationQueued || nativeRegistrationRunning) && !Input)
+            return renderPage(tr('loading'));
         if (
             !Input ||
             !Button ||
@@ -581,8 +724,8 @@
         const flexRow = (gap = 8) => ({ display: 'flex', alignItems: 'center', gap });
         const flexible = { flex: '1 1 auto', minWidth: 0 };
         const action = (
-            label,
-            onClick,
+            label: Dynamic,
+            onClick: Dynamic,
             size = 'medium',
             disabled = false,
             loading = false,
@@ -597,7 +740,14 @@
                 disabled,
                 loading,
             });
-        const input = (key, type, value, onChange, onBlur, disabled = false) =>
+        const input = (
+            key: Dynamic,
+            type: Dynamic,
+            value: Dynamic,
+            onChange: Dynamic,
+            onBlur: Dynamic,
+            disabled = false,
+        ) =>
             create(
                 'div',
                 {
@@ -615,12 +765,13 @@
                     autoComplete: 'off',
                     inputRef:
                         key === 'ringtone' || key === 'ringback'
-                            ? (element) => setNativeInputPlaceholder(element, tr('defaultZalo'))
+                            ? (element: Dynamic) =>
+                                  setNativeInputPlaceholder(element, tr('defaultZalo'))
                             : undefined,
                     'aria-label': tr(key),
                 }),
             );
-        const status = (key) => {
+        const status = (key: Dynamic) => {
             const item = statuses[key];
             return item && item.error && item.messageKey
                 ? create(
@@ -634,13 +785,13 @@
                 : null;
         };
         const row = (
-            label,
-            control,
-            statusKey,
+            label: Dynamic,
+            control: Dynamic,
+            statusKey: Dynamic,
             edge = 'single',
             description = '',
             footnote = '',
-            style = null,
+            style: Record<string, unknown> | null = null,
         ) =>
             create(
                 'div',
@@ -676,8 +827,8 @@
                 ),
             );
         const section = (
-            title,
-            children,
+            title: Dynamic,
+            children: Dynamic,
             description = '',
             isFirstSection = false,
             descriptionNote = '',
@@ -709,7 +860,7 @@
                 ),
             );
 
-        const UserscriptsManager = ({ onScriptsChange }) => {
+        const UserscriptsManager = ({ onScriptsChange }: Dynamic) => {
             const [scripts, setScripts] = React.useState([]);
             const [editorPages, setEditorPages] = React.useState([]);
             const [pendingNavigation, setPendingNavigation] = React.useState(null);
@@ -724,7 +875,7 @@
             const draftSequence = React.useRef(0);
             const editorType = React.useRef(null);
             const editorPageIds = React.useRef(new Map());
-            const readMetadataName = (source) => {
+            const readMetadataName = (source: Dynamic) => {
                 const block = String(source).match(
                     /\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/i,
                 );
@@ -732,7 +883,7 @@
                 const match = block[1].match(/^[\t ]*\/\/[\t ]*@name(?:[\t ]+(.+?))?[\t ]*$/im);
                 return match ? String(match[1] || '').trim() : '';
             };
-            const writeMetadataName = (source, value) => {
+            const writeMetadataName = (source: Dynamic, value: Dynamic) => {
                 const code = String(source);
                 const name = String(value);
                 const block = /\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/i;
@@ -764,7 +915,7 @@
                 '// @match        https://chat.zalo.me/*\n// @run-at       document-idle\n' +
                 "// ==/UserScript==\n\n(function () {\n  'use strict';\n\n" +
                 "  console.log('Hello from Zalo userscript');\n})();\n";
-            const notify = (value, failed = false) => {
+            const notify = (value: Dynamic, failed = false) => {
                 clearTimeout(messageTimer.current);
                 setMessage(value);
                 setError(failed);
@@ -776,30 +927,34 @@
                         }
                     }, 2600);
             };
-            const publishScripts = (next) => {
+            const publishScripts = (next: Dynamic) => {
                 scriptsRef.current = next;
                 setScripts(next);
-                onScriptsChange(next.filter((item) => item.enabled).length);
+                onScriptsChange(next.filter((item: Dynamic) => item.enabled).length);
             };
-            const fail = (reason) => {
-                const key = reason && (reason.code || reason.message);
-                const mapped = {
-                    USERSCRIPTS_EMPTY_SCRIPT: 'errorEmpty',
-                    USERSCRIPTS_SCRIPT_TOO_LARGE: 'errorTooLarge',
-                    USERSCRIPTS_NAME_TOO_LONG: 'errorNameTooLong',
-                    USERSCRIPTS_SCRIPT_NOT_FOUND: 'errorNotFound',
-                }[key];
+            const fail = (reason: Dynamic) => {
+                const key = String((reason && (reason.code || reason.message)) || '');
+                const mapped = (
+                    {
+                        USERSCRIPTS_EMPTY_SCRIPT: 'errorEmpty',
+                        USERSCRIPTS_SCRIPT_TOO_LARGE: 'errorTooLarge',
+                        USERSCRIPTS_NAME_TOO_LONG: 'errorNameTooLong',
+                        USERSCRIPTS_SCRIPT_NOT_FOUND: 'errorNotFound',
+                    } as Record<string, string>
+                )[key];
                 notify(
                     mapped ? translateUserscripts(mapped) : String(reason.message || reason),
                     true,
                 );
             };
             const refresh = async () => {
-                const result = await rpc('userscripts:list');
+                const result = (await rpc('userscripts:list')) as Array<
+                    Record<string, unknown> & { id: string }
+                >;
                 if (!mounted.current) return;
                 publishScripts(result);
-                setEditorPages((old) =>
-                    old.map((page) => {
+                setEditorPages((old: Dynamic) =>
+                    old.map((page: Dynamic) => {
                         if (!page.script) return page;
                         const current = result.find((item) => item.id === page.script.id);
                         return current ? { ...page, script: current } : page;
@@ -819,7 +974,7 @@
             React.useEffect(() => {
                 if (
                     !pendingNavigation ||
-                    !editorPages.some((page) => page.pageId === pendingNavigation)
+                    !editorPages.some((page: Dynamic) => page.pageId === pendingNavigation)
                 )
                     return;
                 navigationRef.current.goTo(pendingNavigation);
@@ -835,7 +990,7 @@
                 busyRef.current = false;
                 if (mounted.current) setBusy(false);
             };
-            const openPage = (script) => {
+            const openPage = (script: Dynamic) => {
                 const existingId = editorPageIds.current.get(script.id);
                 if (existingId) {
                     navigationRef.current.goTo(existingId);
@@ -843,12 +998,12 @@
                 }
                 const pageId = USERSCRIPTS_PAGE_ID + '-script-' + script.id;
                 editorPageIds.current.set(script.id, pageId);
-                setEditorPages((old) => [...old, { pageId, script, draft: null }]);
+                setEditorPages((old: Dynamic) => [...old, { pageId, script, draft: null }]);
                 setPendingNavigation(pageId);
             };
-            const createScript = (source, suggestedName) => {
+            const createScript = (source?: string, suggestedName?: string) => {
                 const pageId = USERSCRIPTS_PAGE_ID + '-new-' + ++draftSequence.current;
-                setEditorPages((old) => [
+                setEditorPages((old: Dynamic) => [
                     ...old,
                     {
                         pageId,
@@ -868,7 +1023,10 @@
             const importScript = async () => {
                 if (!beginOperation()) return;
                 try {
-                    const imported = await rpc('userscripts:import-file');
+                    const imported = (await rpc('userscripts:import-file')) as {
+                        code?: string;
+                        suggestedName?: string;
+                    } | null;
                     if (mounted.current && imported)
                         createScript(imported.code, imported.suggestedName);
                 } catch (reason) {
@@ -877,28 +1035,30 @@
                     endOperation();
                 }
             };
-            const updatePage = (pageId, updated) => {
+            const updatePage = (pageId: Dynamic, updated: Dynamic) => {
                 editorPageIds.current.set(updated.id, pageId);
                 const current = scriptsRef.current;
-                const next = current.some((item) => item.id === updated.id)
-                    ? current.map((item) => (item.id === updated.id ? updated : item))
+                const next = current.some((item: Dynamic) => item.id === updated.id)
+                    ? current.map((item: Dynamic) => (item.id === updated.id ? updated : item))
                     : [updated, ...current];
                 publishScripts(next);
-                setEditorPages((old) =>
-                    old.map((page) =>
+                setEditorPages((old: Dynamic) =>
+                    old.map((page: Dynamic) =>
                         page.pageId === pageId ? { ...page, script: updated, draft: null } : page,
                     ),
                 );
             };
-            const removePage = (pageId, scriptId) => {
+            const removePage = (pageId: Dynamic, scriptId: Dynamic) => {
                 editorPageIds.current.delete(scriptId);
-                const next = scriptsRef.current.filter((item) => item.id !== scriptId);
+                const next = scriptsRef.current.filter((item: Dynamic) => item.id !== scriptId);
                 publishScripts(next);
-                setEditorPages((old) => old.filter((page) => page.pageId !== pageId));
+                setEditorPages((old: Dynamic) =>
+                    old.filter((page: Dynamic) => page.pageId !== pageId),
+                );
                 navigationRef.current.back();
                 notify('');
             };
-            const ScriptEditor = ({ page }) => {
+            const ScriptEditor = ({ page }: Dynamic) => {
                 const initial = page.script || page.draft || { name: '', enabled: true, code: '' };
                 const initialMetadataName = readMetadataName(initial.code);
                 const [name, setName] = React.useState(
@@ -917,7 +1077,10 @@
                 const codeInputRef = React.useRef(null);
                 const editorLineStyleRef = React.useRef({});
                 const editorLineRowsRef = React.useRef([]);
-                const measureEditorLines = (element, source = element && element.value) => {
+                const measureEditorLines = (
+                    element: Dynamic,
+                    source = element && element.value,
+                ) => {
                     if (!element || !element.ownerDocument || !element.ownerDocument.body) return;
                     const view = element.ownerDocument.defaultView;
                     if (!view || typeof view.getComputedStyle !== 'function') return;
@@ -988,7 +1151,7 @@
                         setEditorLineRows(rows);
                     }
                 };
-                const attachCodeInput = (element) => {
+                const attachCodeInput = (element: Dynamic) => {
                     const previous = codeInputRef.current;
                     if (previous && previous !== element) {
                         previous.removeEventListener('scroll', previous.__userscriptsLineScroll);
@@ -1000,7 +1163,7 @@
                     const view = element.ownerDocument && element.ownerDocument.defaultView;
                     if (view && typeof view.getComputedStyle === 'function') {
                         const computed = view.getComputedStyle(element);
-                        const nextStyle = {
+                        const nextStyle: Record<string, string> = {
                             lineHeight:
                                 computed.lineHeight === 'normal'
                                     ? (parseFloat(computed.fontSize) || 14) * 1.2 + 'px'
@@ -1008,7 +1171,9 @@
                         };
                         if (
                             Object.keys(nextStyle).some(
-                                (key) => nextStyle[key] !== editorLineStyleRef.current[key],
+                                (key: string) =>
+                                    nextStyle[key] !==
+                                    (editorLineStyleRef.current as Record<string, string>)[key],
                             )
                         ) {
                             editorLineStyleRef.current = nextStyle;
@@ -1029,16 +1194,18 @@
                         typeof view.ResizeObserver === 'function'
                     ) {
                         let observedWidth = element.getBoundingClientRect().width;
-                        element.__userscriptsLineResize = new view.ResizeObserver((entries) => {
-                            const width =
-                                entries[0] &&
-                                entries[0].contentRect &&
-                                entries[0].contentRect.width;
-                            if (width && width !== observedWidth) {
-                                observedWidth = width;
-                                measureEditorLines(element, element.value);
-                            }
-                        });
+                        element.__userscriptsLineResize = new view.ResizeObserver(
+                            (entries: Dynamic) => {
+                                const width =
+                                    entries[0] &&
+                                    entries[0].contentRect &&
+                                    entries[0].contentRect.width;
+                                if (width && width !== observedWidth) {
+                                    observedWidth = width;
+                                    measureEditorLines(element, element.value);
+                                }
+                            },
+                        );
                         element.__userscriptsLineResize.observe(element);
                     }
                 };
@@ -1062,18 +1229,20 @@
                         closePendingConfirmation();
                     };
                 }, [currentPage, page.pageId]);
-                const editorNotify = (value, failed = false) => {
+                const editorNotify = (value: Dynamic, failed = false) => {
                     setEditorMessage(value);
                     setEditorError(failed);
                 };
-                const editorFail = (reason) => {
-                    const key = reason && (reason.code || reason.message);
-                    const mapped = {
-                        USERSCRIPTS_EMPTY_SCRIPT: 'errorEmpty',
-                        USERSCRIPTS_SCRIPT_TOO_LARGE: 'errorTooLarge',
-                        USERSCRIPTS_NAME_TOO_LONG: 'errorNameTooLong',
-                        USERSCRIPTS_SCRIPT_NOT_FOUND: 'errorNotFound',
-                    }[key];
+                const editorFail = (reason: Dynamic) => {
+                    const key = String((reason && (reason.code || reason.message)) || '');
+                    const mapped = (
+                        {
+                            USERSCRIPTS_EMPTY_SCRIPT: 'errorEmpty',
+                            USERSCRIPTS_SCRIPT_TOO_LARGE: 'errorTooLarge',
+                            USERSCRIPTS_NAME_TOO_LONG: 'errorNameTooLong',
+                            USERSCRIPTS_SCRIPT_NOT_FOUND: 'errorNotFound',
+                        } as Record<string, string>
+                    )[key];
                     editorNotify(
                         mapped ? translateUserscripts(mapped) : String(reason.message || reason),
                         true,
@@ -1102,9 +1271,13 @@
                             code: savedCode,
                         });
                         if (!mounted.current) return;
-                        setName(saved.name);
+                        const savedScript = saved as { name?: string };
+                        setName(savedScript.name || '');
                         setCode(savedCode);
-                        updatePage(page.pageId, { ...saved, code: savedCode });
+                        updatePage(page.pageId, {
+                            ...(saved as Record<string, unknown>),
+                            code: savedCode,
+                        });
                         editorNotify('');
                         if (navigationRef.current.currentPage === page.pageId)
                             navigationRef.current.back();
@@ -1114,7 +1287,7 @@
                         endEditorOperation();
                     }
                 };
-                const toggle = async (next) => {
+                const toggle = async (next: Dynamic) => {
                     if (!page.script) {
                         setEnabled(next);
                         return;
@@ -1165,7 +1338,7 @@
                                 // Zalo's React confirmation host renders this exact shared identity.
                                 name: CONFIRM_MODAL_NAME,
                             };
-                            const finish = (accepted, closeModal = false) => {
+                            const finish = (accepted: Dynamic, closeModal = false) => {
                                 if (settled) return;
                                 settled = true;
                                 if (pendingConfirmation === finish) pendingConfirmation = null;
@@ -1244,11 +1417,13 @@
                         setCode(page.script.code);
                         editorNotify('');
                     } else {
-                        setEditorPages((old) => old.filter((item) => item.pageId !== page.pageId));
+                        setEditorPages((old: Dynamic) =>
+                            old.filter((item: Dynamic) => item.pageId !== page.pageId),
+                        );
                     }
                     navigationRef.current.back();
                 };
-                const handleCodeKeyDown = (event) => {
+                const handleCodeKeyDown = (event: Dynamic) => {
                     if (editorBusyRef.current) return;
                     // Keep PageUp/PageDown native to the focused textarea. Zalo's
                     // StackPage/Scrollbar ancestors also handle these keys; letting the
@@ -1301,14 +1476,14 @@
                                         maxLength: 160,
                                         required: true,
                                         disabled: editorBusy,
-                                        onChange: (event) => {
+                                        onChange: (event: Dynamic) => {
                                             const nextName = event.target.value;
                                             setName(nextName);
-                                            setCode((current) =>
+                                            setCode((current: Dynamic) =>
                                                 writeMetadataName(current, nextName),
                                             );
                                         },
-                                        onKeyDown: (event) => {
+                                        onKeyDown: (event: Dynamic) => {
                                             if (event.key === 'Enter') {
                                                 event.preventDefault();
                                                 save();
@@ -1406,29 +1581,32 @@
                                                             'px)',
                                                     },
                                                 },
-                                                code.split(/\r\n|\r|\n/).map((_line, index) =>
-                                                    create(
-                                                        'div',
-                                                        {
-                                                            key: index,
-                                                            style: {
-                                                                height:
-                                                                    (editorLineRows[index] || 1) *
-                                                                        (parseFloat(
-                                                                            editorLineStyle.lineHeight,
-                                                                        ) || 0) +
-                                                                    'px',
-                                                                minHeight:
-                                                                    editorLineStyle.lineHeight ||
-                                                                    '1em',
-                                                                lineHeight:
-                                                                    editorLineStyle.lineHeight ||
-                                                                    'inherit',
+                                                code
+                                                    .split(/\r\n|\r|\n/)
+                                                    .map((_line: Dynamic, index: Dynamic) =>
+                                                        create(
+                                                            'div',
+                                                            {
+                                                                key: index,
+                                                                style: {
+                                                                    height:
+                                                                        (editorLineRows[index] ||
+                                                                            1) *
+                                                                            (parseFloat(
+                                                                                editorLineStyle.lineHeight,
+                                                                            ) || 0) +
+                                                                        'px',
+                                                                    minHeight:
+                                                                        editorLineStyle.lineHeight ||
+                                                                        '1em',
+                                                                    lineHeight:
+                                                                        editorLineStyle.lineHeight ||
+                                                                        'inherit',
+                                                                },
                                                             },
-                                                        },
-                                                        String(index + 1),
+                                                            String(index + 1),
+                                                        ),
                                                     ),
-                                                ),
                                             ),
                                         ),
                                         create(Input, {
@@ -1440,7 +1618,8 @@
                                                 17,
                                                 code.split(/\r\n|\r|\n/).length,
                                                 editorLineRows.reduce(
-                                                    (total, count) => total + count,
+                                                    (total: Dynamic, count: Dynamic) =>
+                                                        total + count,
                                                     0,
                                                 ),
                                             ),
@@ -1454,7 +1633,7 @@
                                             value: code,
                                             spellCheck: false,
                                             disabled: editorBusy,
-                                            onChange: (event) => {
+                                            onChange: (event: Dynamic) => {
                                                 if (editorBusyRef.current) return;
                                                 const nextCode = event.target.value;
                                                 setCode(nextCode);
@@ -1531,12 +1710,12 @@
                 );
             };
             if (!editorType.current) editorType.current = ScriptEditor;
-            const filtered = scripts.filter((item) =>
+            const filtered = scripts.filter((item: Dynamic) =>
                 (item.name + ' ' + (item.description || ''))
                     .toLocaleLowerCase()
                     .includes(query.trim().toLocaleLowerCase()),
             );
-            const itemRow = (script, index) =>
+            const itemRow = (script: Dynamic, index: Dynamic) =>
                 create(
                     'div',
                     {
@@ -1557,7 +1736,7 @@
                         onClick: () => {
                             if (!busyRef.current) openPage(script);
                         },
-                        onKeyDown: (event) => {
+                        onKeyDown: (event: Dynamic) => {
                             if (!busyRef.current && (event.key === 'Enter' || event.key === ' ')) {
                                 event.preventDefault();
                                 openPage(script);
@@ -1608,7 +1787,7 @@
                                 create(Input, {
                                     value: query,
                                     textKey: translateUserscripts('search'),
-                                    onChange: (event) => setQuery(event.target.value),
+                                    onChange: (event: Dynamic) => setQuery(event.target.value),
                                     className: 'zl-input',
                                 }),
                             ),
@@ -1679,33 +1858,41 @@
                 React.Fragment,
                 null,
                 listPage,
-                editorPages.map((page) => create(editorType.current, { key: page.pageId, page })),
+                editorPages.map((page: Dynamic) =>
+                    create(editorType.current, { key: page.pageId, page }),
+                ),
             );
         };
         if (!userscriptsManagerType.current) userscriptsManagerType.current = UserscriptsManager;
 
-        const errorKey = (error) =>
-            ({
-                ADVANCED_SETTINGS_INVALID_SOUND_KIND: 'errorSoundKind',
-                ADVANCED_SETTINGS_INVALID_DELAY: 'errorDelayInvalid',
-                ADVANCED_SETTINGS_NEGATIVE_DELAY: 'errorDelayNegative',
-                ADVANCED_SETTINGS_MAX_DELAY_EXCEEDED: 'errorDelayMax',
-                ADVANCED_SETTINGS_INVALID_PATH: 'errorPathInvalid',
-                ADVANCED_SETTINGS_ABSOLUTE_PATH_REQUIRED: 'errorPathAbsolute',
-                ADVANCED_SETTINGS_UNSUPPORTED_AUDIO_FORMAT: 'errorAudioFormat',
-                ADVANCED_SETTINGS_AUDIO_FILE_UNREADABLE: 'errorAudioRead',
-                ADVANCED_SETTINGS_INVALID_VALUE: 'errorValueInvalid',
-                ADVANCED_SETTINGS_INVALID_SCREENSHOT_KIND: 'errorScreenshotKind',
-                ADVANCED_SETTINGS_INVALID_DEV_MODE_VALUE: 'errorDevModeValue',
-            })[error && (error.code || error.message)] || 'errorGeneric';
-        const saveSound = async (kind, value) => {
+        const errorKey = (error: Dynamic): string =>
+            (
+                {
+                    ADVANCED_SETTINGS_INVALID_SOUND_KIND: 'errorSoundKind',
+                    ADVANCED_SETTINGS_INVALID_DELAY: 'errorDelayInvalid',
+                    ADVANCED_SETTINGS_NEGATIVE_DELAY: 'errorDelayNegative',
+                    ADVANCED_SETTINGS_MAX_DELAY_EXCEEDED: 'errorDelayMax',
+                    ADVANCED_SETTINGS_INVALID_PATH: 'errorPathInvalid',
+                    ADVANCED_SETTINGS_ABSOLUTE_PATH_REQUIRED: 'errorPathAbsolute',
+                    ADVANCED_SETTINGS_UNSUPPORTED_AUDIO_FORMAT: 'errorAudioFormat',
+                    ADVANCED_SETTINGS_AUDIO_FILE_UNREADABLE: 'errorAudioRead',
+                    ADVANCED_SETTINGS_INVALID_VALUE: 'errorValueInvalid',
+                    ADVANCED_SETTINGS_INVALID_SCREENSHOT_KIND: 'errorScreenshotKind',
+                    ADVANCED_SETTINGS_INVALID_DEV_MODE_VALUE: 'errorDevModeValue',
+                } as Record<string, string>
+            )[error && (error.code || error.message)] || 'errorGeneric';
+        const saveSound = async (kind: Dynamic, value: Dynamic) => {
             const version = (saveVersions.current[kind] || 0) + 1;
             saveVersions.current[kind] = version;
             setBusy(kind, true);
             try {
                 const saved = await rpc('saveSound', kind, value);
                 if (saveVersions.current[kind] !== version) return false;
-                if (mounted.current) setSettings((old) => ({ ...old, [kind]: saved[kind] }));
+                if (mounted.current)
+                    setSettings((old: Dynamic) => ({
+                        ...old,
+                        [kind]: (saved as Record<string, unknown>)[kind],
+                    }));
                 setStatus(kind, '');
                 return true;
             } catch (error) {
@@ -1715,7 +1902,7 @@
                 if (saveVersions.current[kind] === version) setBusy(kind, false);
             }
         };
-        function runScheduledSave(key, scheduled) {
+        function runScheduledSave(key: Dynamic, scheduled: Dynamic) {
             const promise = Promise.resolve().then(() => scheduled.callback(scheduled.value));
             savePromises.current[key] = promise;
             const clear = () => {
@@ -1724,7 +1911,7 @@
             promise.then(clear, clear);
             return promise;
         }
-        const scheduleSave = (key, callback, value) => {
+        const scheduleSave = (key: Dynamic, callback: Dynamic, value: Dynamic) => {
             clearTimeout(saveTimers.current[key]);
             scheduledSaves.current[key] = { callback, value };
             saveTimers.current[key] = setTimeout(() => {
@@ -1734,7 +1921,7 @@
                 if (scheduled) runScheduledSave(key, scheduled);
             }, 400);
         };
-        const flushSave = (key) => {
+        const flushSave = (key: Dynamic) => {
             const scheduled = scheduledSaves.current[key];
             if (scheduled) {
                 clearTimeout(saveTimers.current[key]);
@@ -1750,7 +1937,7 @@
             // Await that exact operation rather than relying on the global RPC queue.
             return savePromises.current[key];
         };
-        const saveDelay = async (kind, value, statusKey) => {
+        const saveDelay = async (kind: Dynamic, value: Dynamic, statusKey: Dynamic) => {
             const version = (saveVersions.current[statusKey] || 0) + 1;
             saveVersions.current[statusKey] = version;
             setBusy(statusKey, true);
@@ -1758,7 +1945,11 @@
                 const saved = await rpc('saveScreenshotDelay', kind, value);
                 if (saveVersions.current[statusKey] !== version) return;
                 const key = kind === 'withZalo' ? 'zcapDelayWithZalo' : 'zcapDelayWithoutZalo';
-                if (mounted.current) setSettings((old) => ({ ...old, [key]: saved[key] }));
+                if (mounted.current)
+                    setSettings((old: Dynamic) => ({
+                        ...old,
+                        [key]: (saved as Record<string, unknown>)[key],
+                    }));
                 setStatus(statusKey, '');
             } catch (error) {
                 if (saveVersions.current[statusKey] === version)
@@ -1767,7 +1958,7 @@
                 if (saveVersions.current[statusKey] === version) setBusy(statusKey, false);
             }
         };
-        const saveDeviceBackends = async (value) => {
+        const saveDeviceBackends = async (value: Dynamic) => {
             const statusKey = 'device-backends';
             const version = (saveVersions.current[statusKey] || 0) + 1;
             saveVersions.current[statusKey] = version;
@@ -1779,7 +1970,11 @@
                     value.audioBackend,
                 );
                 if (saveVersions.current[statusKey] !== version) return;
-                if (mounted.current) setSettings((old) => ({ ...old, ...saved }));
+                if (mounted.current)
+                    setSettings((old: Dynamic) => ({
+                        ...old,
+                        ...(saved as Record<string, unknown>),
+                    }));
                 setStatus(statusKey, '');
             } catch (error) {
                 if (saveVersions.current[statusKey] === version)
@@ -1788,7 +1983,7 @@
                 if (saveVersions.current[statusKey] === version) setBusy(statusKey, false);
             }
         };
-        const browseSound = async (kind) => {
+        const browseSound = async (kind: Dynamic) => {
             const lockKey = 'browse-' + kind;
             // Native Button can deliver another click before React commits the
             // disabled state. Lock synchronously so one user gesture sequence can
@@ -1808,7 +2003,8 @@
                 if (!mounted.current) return;
                 const selected = await rpc('pickSound', kind);
                 if (selected) {
-                    if (mounted.current) setSettings((old) => ({ ...old, [kind]: selected }));
+                    if (mounted.current)
+                        setSettings((old: Dynamic) => ({ ...old, [kind]: selected }));
                     await saveSound(kind, selected);
                 }
             } catch (error) {
@@ -1820,7 +2016,7 @@
         };
         // All preview controls share this coordinator. A preview ID identifies the
         // toggle button, while the resolver can load audio from any future source.
-        const togglePreview = async (previewId, resolveUrl, onError) => {
+        const togglePreview = async (previewId: Dynamic, resolveUrl: Dynamic, onError: Dynamic) => {
             if (activePreviewId === previewId) {
                 stopPreview();
                 return;
@@ -1843,7 +2039,7 @@
                     audio.removeAttribute('src');
                     audio.load();
                 };
-                const finishPreview = (messageKey) => {
+                const finishPreview = (messageKey?: string) => {
                     if (previewAudio !== audio || generation !== previewGeneration) return;
                     releasePreviewAudio();
                     activePreviewId = null;
@@ -1868,13 +2064,13 @@
                 }
             }
         };
-        const previewSound = (kind) =>
+        const previewSound = (kind: Dynamic) =>
             togglePreview(
                 kind,
                 () => rpc('previewSound', kind, settings[kind] || ''),
-                (messageKey) => setStatus(kind, messageKey, true),
+                (messageKey: Dynamic) => setStatus(kind, messageKey, true),
             );
-        const soundRow = (kind, label, edge) =>
+        const soundRow = (kind: Dynamic, label: Dynamic, edge: Dynamic) =>
             create(
                 'div',
                 {
@@ -1913,14 +2109,14 @@
                             kind,
                             'text',
                             settings[kind],
-                            (event) => {
+                            (event: Dynamic) => {
                                 const value = event.target.value;
                                 stopPreview();
                                 saveVersions.current[kind] = (saveVersions.current[kind] || 0) + 1;
-                                setSettings((old) => ({ ...old, [kind]: value }));
+                                setSettings((old: Dynamic) => ({ ...old, [kind]: value }));
                                 scheduleSave(
                                     kind,
-                                    (nextValue) => saveSound(kind, nextValue),
+                                    (nextValue: Dynamic) => saveSound(kind, nextValue),
                                     value,
                                 );
                             },
@@ -1949,7 +2145,7 @@
                             clearTimeout(saveTimers.current[kind]);
                             saveTimers.current[kind] = null;
                             delete scheduledSaves.current[kind];
-                            setSettings((old) => ({ ...old, [kind]: '' }));
+                            setSettings((old: Dynamic) => ({ ...old, [kind]: '' }));
                             saveSound(kind, '');
                             // Keep the native Button width stable while autosaving. Its loading
                             // spinner expands the control and shifts the adjacent Browse action.
@@ -1961,18 +2157,18 @@
                 ),
             );
 
-        const delayRow = (kind, label, fallback, edge) => {
+        const delayRow = (kind: Dynamic, label: Dynamic, fallback: Dynamic, edge: Dynamic) => {
             const key = kind === 'withZalo' ? 'zcapDelayWithZalo' : 'zcapDelayWithoutZalo';
             const statusKey = kind === 'withZalo' ? 'delay-with' : 'delay-without';
-            const update = (value) =>
-                setSettings((old) => ({ ...old, [key]: normalizeDelay(value) }));
-            const handleChange = (event) => {
+            const update = (value: Dynamic) =>
+                setSettings((old: Dynamic) => ({ ...old, [key]: normalizeDelay(value) }));
+            const handleChange = (event: Dynamic) => {
                 saveVersions.current[statusKey] = (saveVersions.current[statusKey] || 0) + 1;
                 const value = normalizeDelay(event.target.value);
                 update(value);
                 scheduleSave(
                     statusKey,
-                    (nextValue) => saveDelay(kind, nextValue, statusKey),
+                    (nextValue: Dynamic) => saveDelay(kind, nextValue, statusKey),
                     value,
                 );
             };
@@ -2010,7 +2206,7 @@
                         clearTimeout(saveTimers.current[statusKey]);
                         saveTimers.current[statusKey] = null;
                         delete scheduledSaves.current[statusKey];
-                        setSettings((old) => ({ ...old, [key]: fallback }));
+                        setSettings((old: Dynamic) => ({ ...old, [key]: fallback }));
                         saveDelay(kind, '', statusKey);
                         // Keep the native Button's width stable while saving. Its loading
                         // spinner adds 18px plus spacing and shifts the adjacent numeric Input.
@@ -2030,19 +2226,25 @@
             );
         };
 
-        const backendRow = (kind, label, options, edge, style = null) => {
+        const backendRow = (
+            kind: Dynamic,
+            label: Dynamic,
+            options: Dynamic,
+            edge: Dynamic,
+            style: Record<string, unknown> | null = null,
+        ) => {
             const valueKey = kind === 'camera' ? 'cameraBackend' : 'audioBackend';
             const control = create(Select, {
                 value: settings[valueKey] || 'auto',
-                options: options.map(([value, text]) => ({ value, text })),
-                onChange: (value) => {
-                    if (!options.some(([optionValue]) => optionValue === value)) return;
+                options: options.map(([value, text]: Dynamic) => ({ value, text })),
+                onChange: (value: Dynamic) => {
+                    if (!options.some(([optionValue]: Dynamic) => optionValue === value)) return;
                     const next = {
                         cameraBackend: settings.cameraBackend || 'auto',
                         audioBackend: settings.audioBackend || 'auto',
                     };
                     next[valueKey] = value;
-                    setSettings((old) => ({ ...old, ...next }));
+                    setSettings((old: Dynamic) => ({ ...old, ...next }));
                     saveVersions.current['device-backends'] =
                         (saveVersions.current['device-backends'] || 0) + 1;
                     scheduleSave('device-backends', saveDeviceBackends, next);
@@ -2071,19 +2273,23 @@
             checked: settings.keepRecalled === true,
             size: 'm',
             disabled: !!pending.recalled,
-            onChange: async (next) => {
+            onChange: async (next: Dynamic) => {
                 if (operationLocks.current.recalled) return;
                 operationLocks.current.recalled = true;
                 const previous = settings.keepRecalled === true;
                 setBusy('recalled', true);
-                setSettings((old) => ({ ...old, keepRecalled: next }));
+                setSettings((old: Dynamic) => ({ ...old, keepRecalled: next }));
                 try {
                     const saved = await rpc('setKeepRecalled', next);
                     if (mounted.current)
-                        setSettings((old) => ({ ...old, keepRecalled: saved.keepRecalled }));
+                        setSettings((old: Dynamic) => ({
+                            ...old,
+                            keepRecalled: (saved as { keepRecalled?: boolean }).keepRecalled,
+                        }));
                     setStatus('recalled', '');
                 } catch (error) {
-                    if (mounted.current) setSettings((old) => ({ ...old, keepRecalled: previous }));
+                    if (mounted.current)
+                        setSettings((old: Dynamic) => ({ ...old, keepRecalled: previous }));
                     setStatus('recalled', errorKey(error), true);
                 } finally {
                     operationLocks.current.recalled = false;
@@ -2095,24 +2301,24 @@
             checked: settings.devModeEnabled === true,
             size: 'm',
             disabled: settings.devModeForced === true || !!pending.devmode,
-            onChange: async (next) => {
+            onChange: async (next: Dynamic) => {
                 if (settings.devModeForced || operationLocks.current.devmode) return;
                 operationLocks.current.devmode = true;
                 const previous = settings.devModeEnabled === true;
                 setBusy('devmode', true);
-                setSettings((old) => ({ ...old, devModeEnabled: next }));
+                setSettings((old: Dynamic) => ({ ...old, devModeEnabled: next }));
                 try {
                     const saved = await rpc('setDevMode', next);
                     if (mounted.current)
-                        setSettings((old) => ({
+                        setSettings((old: Dynamic) => ({
                             ...old,
-                            devModeEnabled: saved.devModeEnabled,
-                            devModeForced: saved.devModeForced,
+                            devModeEnabled: (saved as { devModeEnabled?: boolean }).devModeEnabled,
+                            devModeForced: (saved as { devModeForced?: boolean }).devModeForced,
                         }));
                     setStatus('devmode', '');
                 } catch (error) {
                     if (mounted.current)
-                        setSettings((old) => ({ ...old, devModeEnabled: previous }));
+                        setSettings((old: Dynamic) => ({ ...old, devModeEnabled: previous }));
                     setStatus('devmode', errorKey(error), true);
                 } finally {
                     operationLocks.current.devmode = false;
@@ -2218,7 +2424,7 @@
                             'aria-label': tr('userscriptsTitle'),
                             'aria-busy': !!pending.userscripts,
                             onClick: () => navigationRef.current.goTo(USERSCRIPTS_PAGE_ID),
-                            onKeyDown: (event) => {
+                            onKeyDown: (event: Dynamic) => {
                                 if (event.key === 'Enter' || event.key === ' ') {
                                     event.preventDefault();
                                     event.currentTarget.click();
@@ -2277,22 +2483,32 @@
         );
     }
 
-    function AdvancedSettingsSlot({ React }) {
+    function AdvancedSettingsSlot({ React }: Dynamic) {
         return React.createElement(AdvancedSettingsPanel, { React });
     }
 
     function registerMenuItem() {
-        registerNativeComponents();
+        scheduleNativeComponents();
         const registry = window.ZaloPluginRegistry;
         if (!registry || typeof registry.registerSlot !== 'function') return false;
-        if (window.__zaloAdvancedSettingsRegistered) return true;
+        if (window.__zaloAdvancedSettingsRegistered) {
+            stopRegistryObserver();
+            return true;
+        }
         window.__zaloAdvancedSettingsRegistered = registry.registerSlot('settings-menu', {
             id: 'advanced-settings',
             title: translate('menu.open'),
             icon: 'Setting_24_Line',
-            render: (React) => React.createElement(AdvancedSettingsSlot, { React }),
+            render: (React: Dynamic) => React.createElement(AdvancedSettingsSlot, { React }),
         });
+        if (window.__zaloAdvancedSettingsRegistered) stopRegistryObserver();
         return window.__zaloAdvancedSettingsRegistered;
+    }
+
+    function stopRegistryObserver() {
+        if (!registryObserver) return;
+        registryObserver.disconnect();
+        registryObserver = null;
     }
 
     function connectLanguageCore() {
@@ -2308,7 +2524,7 @@
                         !['vi', 'en'].includes(request.locale)
                     )
                         return;
-                    window.__zaloAdvancedSetLocale(request.locale, {
+                    window.__zaloAdvancedSetLocale!(request.locale, {
                         source: 'language-core',
                         requestId: request.requestId,
                     });
@@ -2319,20 +2535,25 @@
         }
     }
 
+    window.__zaloAdvancedRenderPanel = (React: Dynamic) =>
+        React.createElement(AdvancedSettingsSlot, { React });
     registerMenuItem();
     connectLanguageCore();
+    window.__zaloAdvancedPanelReady = true;
+    window.dispatchEvent(new CustomEvent('zalo-advanced-panel-ready'));
     window.addEventListener('zalo-language:ready', connectLanguageCore);
     window.addEventListener('zalo-plugin-registry:ready', registerMenuItem);
-    registryObserver = new MutationObserver(() => {
-        if (!window.ZaloPluginRegistry) return;
-        registerMenuItem();
-    });
-    registryObserver.observe(document.documentElement, { childList: true, subtree: true });
+    if (!window.__zaloAdvancedSettingsRegistered) {
+        registryObserver = new MutationObserver(() => {
+            registerMenuItem();
+        });
+        registryObserver.observe(document.documentElement, { childList: true, subtree: true });
+    }
     window.addEventListener(
         'pagehide',
         () => {
             stopPreview();
-            if (registryObserver) registryObserver.disconnect();
+            stopRegistryObserver();
             window.removeEventListener('zalo-language:ready', connectLanguageCore);
             window.removeEventListener('zalo-plugin-registry:ready', registerMenuItem);
             if (unregisterLanguagePlugin) unregisterLanguagePlugin();

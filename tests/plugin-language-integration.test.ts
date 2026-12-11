@@ -13,7 +13,7 @@
     describe('Language Core integration for plugin-owned dictionaries', () => {
         it('keeps Language Core as locale source and request broadcaster only', () => {
             const core = read('plugins/language-core/renderer.ts');
-            assert.match(core, /function registerPlugin\(options\)/);
+            assert.match(core, /function registerPlugin\(options\b/);
             assert.match(core, /LANGUAGE_UPDATE_REQUEST/);
             assert.doesNotMatch(core, /function translate\(/);
             assert.doesNotMatch(core, /validateMessages/);
@@ -49,21 +49,21 @@
                 'Chụp KHÔNG kèm cửa sổ Zalo',
             );
             assert.match(menu, /registry\.registerSlot\('settings-menu'/);
-            assert.match(menu, /render: \(React\) => React\.createElement/);
+            assert.match(menu, /render: \(React(?:: [^)]*)?\) => React\.createElement/);
             assert.match(menu, /function AdvancedSettingsPanel/);
             assert.match(menu, /React\.useEffect/);
             assert.match(menu, /function registerNativeComponents\(\)/);
             assert.match(menu, /source\.includes\('textKey'\)/);
-            assert.match(menu, /onChange: async \(next\) =>/);
+            assert.match(menu, /onChange: async \(next(?:: [^)]*)?\) =>/);
             assert.match(
                 menu,
-                /scheduleSave\(\s*kind,\s*\(nextValue\) => saveSound\(kind, nextValue\),\s*value,?\s*\)/,
+                /scheduleSave\(\s*kind,\s*\(nextValue(?:: [^)]*)?\)\s*=>\s*saveSound\(kind, nextValue\),\s*value,?\s*\)/,
             );
             assert.match(menu, /scheduleSave\(\s*statusKey,/);
             assert.match(menu, /await flushSave\(kind\)/);
             assert.match(
                 menu,
-                /const flushSave = \(key\) => \{[\s\S]*?return runScheduledSave\(key, scheduled\);[\s\S]*?return savePromises\.current\[key\]/,
+                /const flushSave = \(key(?:: [^)]*)?\)\s*=>\s*\{[\s\S]*?return runScheduledSave\(key, scheduled\);[\s\S]*?return savePromises\.current\[key\]/,
             );
             assert.match(menu, /saveVersions\.current/);
             assert.match(menu, /scheduledSaves\.current/);
@@ -80,7 +80,10 @@
                 /advancedSettingsPlugin\.register\(\{[\s\S]*?appDir,/,
                 'Advanced Settings receives the resolved external Zalo app directory',
             );
-            assert.match(main, /dispatchRpc\(request\.method, request\.args\)/);
+            assert.match(
+                main,
+                /dispatchRpc\(\s*request\.method(?:\s+as\s+string)?,\s*request\.args(?:\s+as\s+unknown\[\])?\s*,?\s*\)/,
+            );
             assert.match(main, /\.\.\.require\('\.\.\/userscripts\/locale\.json'\)\.messages/);
             assert.match(menu, /function connectLanguageCore\(\)/);
             assert.match(menu, /registry\.updateSlot\('settings-menu', 'advanced-settings'/);
@@ -134,7 +137,10 @@
             const userscripts = JSON.parse(read('plugins/userscripts/locale.json'));
             assert.equal(userscripts.plugin, 'userscripts');
             assert.match(advanced, /\.\.\.require\('\.\.\/userscripts\/locale\.json'\)\.messages/);
-            assert.match(menu, /const UserscriptsManager = \(\{ onScriptsChange \}\) =>/);
+            assert.match(
+                menu,
+                /const UserscriptsManager = \(\{ onScriptsChange \}(?:: [^)]*)?\) =>/,
+            );
             assert.match(menu, /userscripts-manager/);
             assert.match(menu, /create\(Input,/);
             assert.match(
@@ -144,7 +150,7 @@
             assert.match(menu, /create\(Toggle,/);
             assert.match(
                 menu,
-                /editorPages\.map\(\(page\) => create\(editorType\.current, \{ key: page\.pageId, page \}\)\)/,
+                /editorPages\.map\(\s*\(page(?:: [^)]*)?\)\s*=>\s*create\(editorType\.current, \{\s*key: page\.pageId,\s*page\s*\}\)\s*,?\s*\)/,
             );
             assert.match(
                 menu,
@@ -166,7 +172,7 @@
                 );
             }
             assert.match(advanced, /setUserscriptsHandler/);
-            assert.match(userscriptsMain, /advancedSettings\.getLocale\(\)/);
+            assert.match(userscriptsMain, /(?:advancedSettings|settings)\.getLocale\(\)/);
             assert.match(
                 orchestrator,
                 /userscriptsPlugin\.register\(\{ app, ipcMain, advancedSettings, dialog, appDir \}\)/,
@@ -178,7 +184,7 @@
                 'the Userscripts page does not create its own window',
             );
             assert.doesNotMatch(menu, /manager\.css|userscripts-manager\.css/);
-            assert.match(userscriptsMain, /advancedSettings\.getLocale\(\)/);
+            assert.match(userscriptsMain, /(?:advancedSettings|settings)\.getLocale\(\)/);
             for (const key of Object.keys(userscripts.messages)) {
                 assert.ok(key.startsWith('userscripts.'));
                 assert.deepEqual(Object.keys(userscripts.messages[key]).sort(), ['en', 'vi']);
@@ -193,7 +199,7 @@
             assert.equal(dictionary.plugin, 'dev-mode');
             assert.equal(dictionary.messages['dev-mode.toggleDevTools'].vi, 'Bật/tắt DevTools');
             assert.equal(dictionary.messages['dev-mode.toggleDevTools'].en, 'Toggle DevTools');
-            assert.match(devMode, /onLanguageUpdateRequest\(request\)/);
+            assert.match(devMode, /onLanguageUpdateRequest\(request\b/);
             assert.match(devMode, /translate\('toggleDevTools'\)/);
             assert.match(orchestrator, /activeDevMode = devMode/);
             assert.match(orchestrator, /\['dev-mode', activeDevMode\]/);

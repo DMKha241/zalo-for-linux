@@ -28,12 +28,12 @@ const DBUS_ARGS = [
 ];
 const TIMEOUT_MS = 3000;
 // The host can come and go (extension toggled, panel restarted).
-const RECHECK_MS = 60000;
+const RECHECK_MS = 300000;
 
 let available = false;
-let timer = null;
+let timer: NodeJS.Timeout | null = null;
 
-function parse(out) {
+function parse(out: unknown): boolean {
     return /\btrue\b/.test(String(out));
 }
 
@@ -50,9 +50,14 @@ function init() {
     }
     if (!timer) {
         timer = setInterval(() => {
-            execFile('gdbus', DBUS_ARGS, { timeout: TIMEOUT_MS }, (err, out) => {
-                available = !err && parse(out);
-            });
+            execFile(
+                'gdbus',
+                DBUS_ARGS,
+                { timeout: TIMEOUT_MS },
+                (err: Error | null, out: string | Buffer) => {
+                    available = !err && parse(out);
+                },
+            );
         }, RECHECK_MS);
         timer.unref();
     }

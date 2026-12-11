@@ -1,9 +1,33 @@
-// @ts-nocheck
 'use strict';
 
 const ZALO_MAIN_PAGE = /\/pc-dist\/(?:index|child|login|compact-app)\.html(?:[?#]|$)/;
 
-function isTrustedMainFrame(event, getWindows) {
+interface TransportEvent {
+    sender: {
+        mainFrame: unknown;
+        getURL(): string;
+    };
+    senderFrame: unknown;
+}
+
+interface TransportWindow {
+    isDestroyed(): boolean;
+    webContents: unknown;
+}
+
+interface MainTransportContext {
+    ipcMain: {
+        on(event: string, listener: (event: TransportEvent, locale: string) => void): unknown;
+        removeListener?(
+            event: string,
+            listener: (event: TransportEvent, locale: string) => void,
+        ): unknown;
+    };
+    getWindows: () => TransportWindow[];
+    onLocale: (locale: 'vi' | 'en', event: TransportEvent) => void;
+}
+
+function isTrustedMainFrame(event: TransportEvent, getWindows: () => TransportWindow[]) {
     if (
         !event ||
         !event.sender ||
@@ -31,7 +55,7 @@ function isTrustedMainFrame(event, getWindows) {
     }
 }
 
-function registerMainTransport({ ipcMain, getWindows, onLocale } = {}) {
+function registerMainTransport({ ipcMain, getWindows, onLocale }: MainTransportContext) {
     if (
         !ipcMain ||
         typeof ipcMain.on !== 'function' ||
@@ -41,7 +65,7 @@ function registerMainTransport({ ipcMain, getWindows, onLocale } = {}) {
         throw new TypeError('Language transport requires ipcMain, getWindows and onLocale');
     }
 
-    const listener = (event, locale) => {
+    const listener = (event: TransportEvent, locale: string) => {
         if (locale !== 'vi' && locale !== 'en') return;
         if (!isTrustedMainFrame(event, getWindows)) return;
         try {

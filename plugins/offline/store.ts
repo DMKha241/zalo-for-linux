@@ -4,13 +4,35 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-function validRecord(record) {
-    const info = record && record.info;
+interface OfflineSessionRecord {
+    version: 1;
+    clientId: string;
+    info: {
+        config: { uid: unknown; settings: { features: unknown } };
+        UIN: unknown;
+        decryptKey: unknown;
+        current_time: number;
+        requestStartTime: number;
+    };
+    requestStartTime?: number;
+}
+
+interface SessionCookie {
+    name?: unknown;
+    value?: unknown;
+    httpOnly?: unknown;
+    secure?: unknown;
+    domain?: unknown;
+}
+
+function validRecord(record: unknown): record is OfflineSessionRecord {
+    const candidate = record as Partial<OfflineSessionRecord> | null;
+    const info = candidate && candidate.info;
     return !!(
-        record &&
-        record.version === 1 &&
-        typeof record.clientId === 'string' &&
-        record.clientId &&
+        candidate &&
+        candidate.version === 1 &&
+        typeof candidate.clientId === 'string' &&
+        candidate.clientId &&
         info &&
         info.config &&
         info.config.uid &&
@@ -23,7 +45,7 @@ function validRecord(record) {
 
 // The existing HttpOnly session cookies are the key material. No extra copy of
 // the session or a plaintext decryption key is persisted alongside this file.
-function sessionKey(cookies) {
+function sessionKey(cookies: SessionCookie[]): Buffer | null {
     const values = cookies
         .filter((c) => c.name === 'zpw_sek' && c.value && c.httpOnly && c.secure)
         .map((c) => `${c.domain}:${c.value}`)
@@ -33,17 +55,17 @@ function sessionKey(cookies) {
         : null;
 }
 
-function createStore(directory) {
+function createStore(directory: string) {
     const file = path.join(directory, 'linux-offline-session.enc');
     return {
-        read(key) {
+        read(key: Buffer | null): OfflineSessionRecord | null {
             if (!key) return null;
             try {
                 const data = fs.readFileSync(file);
                 if (data.length < 29) return null;
                 const cipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
                 cipher.setAuthTag(data.subarray(12, 28));
-                const record = JSON.parse(
+                const record: unknown = JSON.parse(
                     Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString(),
                 );
                 return validRecord(record) ? record : null;
@@ -51,7 +73,7 @@ function createStore(directory) {
                 return null;
             }
         },
-        write(key, record) {
+        write(key: Buffer | null, record: unknown): boolean {
             if (!key || !validRecord(record)) return false;
             const plain = JSON.stringify(record);
             if (Buffer.byteLength(plain) > 4 * 1024 * 1024) return false;

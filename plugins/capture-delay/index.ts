@@ -7,7 +7,11 @@ const { createStore } = require('../advanced-settings/store');
 
 const MAX_DELAY_MS = 10000;
 
-function readDelay(app, withZalo) {
+interface CaptureDelayApp {
+    getPath(name: 'userData'): string;
+}
+
+function readDelay(app: CaptureDelayApp, withZalo: boolean): number {
     try {
         const settings = createStore(app.getPath('userData')).read();
         const value = withZalo ? settings.zcapDelayWithZalo : settings.zcapDelayWithoutZalo;
@@ -18,8 +22,8 @@ function readDelay(app, withZalo) {
     }
 }
 
-function install({ app }) {
-    global.__zcapDelayMs = (withZalo) => readDelay(app, withZalo !== false);
+function install({ app }: { app: CaptureDelayApp }): void {
+    global.__zcapDelayMs = (withZalo?: boolean) => readDelay(app, withZalo !== false);
 }
 
 module.exports = { install, readDelay, MAX_DELAY_MS };

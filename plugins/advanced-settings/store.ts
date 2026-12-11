@@ -1,11 +1,19 @@
-// @ts-nocheck
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
-const SOUND_KINDS = ['ringtone', 'ringback'];
+const SOUND_KINDS = ['ringtone', 'ringback'] as const;
+type SoundKind = (typeof SOUND_KINDS)[number];
+
+interface AdvancedSettings {
+    ringtone: string;
+    ringback: string;
+    zcapDelayWithZalo: number;
+    zcapDelayWithoutZalo: number;
+    keepRecalled: boolean;
+}
 const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'webm'];
 
 const ERROR_CODES = Object.freeze({
@@ -22,13 +30,13 @@ const ERROR_CODES = Object.freeze({
     INVALID_DEV_MODE_VALUE: 'ADVANCED_SETTINGS_INVALID_DEV_MODE_VALUE',
 });
 
-function createError(code) {
-    const error = new Error(code);
+function createError(code: string): Error & { code: string } {
+    const error = new Error(code) as Error & { code: string };
     error.code = code;
     return error;
 }
 
-const DEFAULT_SETTINGS = Object.freeze({
+const DEFAULT_SETTINGS: Readonly<AdvancedSettings> = Object.freeze({
     ringtone: '',
     ringback: '',
     zcapDelayWithZalo: 0,
@@ -36,8 +44,9 @@ const DEFAULT_SETTINGS = Object.freeze({
     keepRecalled: false,
 });
 
-function defaultSoundUrl(kind) {
-    if (!SOUND_KINDS.includes(kind)) throw createError(ERROR_CODES.INVALID_SOUND_KIND);
+function defaultSoundUrl(kind: string): string {
+    if (!(SOUND_KINDS as readonly string[]).includes(kind))
+        throw createError(ERROR_CODES.INVALID_SOUND_KIND);
     const devAssets = path.join(__dirname, '..', '..', '..', 'app', 'zcall-assets');
     const assets = fs.existsSync(devAssets)
         ? devAssets
@@ -45,7 +54,7 @@ function defaultSoundUrl(kind) {
     return pathToFileURL(path.join(assets, 'sound', `zalo_${kind}.mp3`)).href;
 }
 
-function validateScreenshotDelay(value, fallbackDefault = 0) {
+function validateScreenshotDelay(value: unknown, fallbackDefault = 0): number {
     if (value === undefined || value === null || value === '') {
         return fallbackDefault;
     }
@@ -62,22 +71,26 @@ function validateScreenshotDelay(value, fallbackDefault = 0) {
     return Math.round(parsed);
 }
 
-function createStore(userDataDir) {
+function createStore(userDataDir: string) {
     const filename = path.join(userDataDir, 'zalo-linux-settings.json');
 
-    function readRaw() {
+    function readRaw(): Record<string, unknown> {
         try {
             const saved = JSON.parse(fs.readFileSync(filename, 'utf8'));
             return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
         } catch (error) {
-            if (error.code !== 'ENOENT')
-                console.error('[advanced-settings] Cannot read settings:', error.message);
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT')
+                console.error(
+                    '[advanced-settings] Cannot read settings:',
+                    (error as Error).message,
+                );
             return {};
         }
     }
 
-    function read() {
-        const settings = { ...DEFAULT_SETTINGS };
+    function read(): AdvancedSettings {
+        const settings: AdvancedSettings = { ...DEFAULT_SETTINGS };
         try {
             const saved = readRaw();
             for (const kind of SOUND_KINDS) {
@@ -99,16 +112,17 @@ function createStore(userDataDir) {
             }
             if (saved.keepRecalled === true) settings.keepRecalled = true;
         } catch (error) {
-            console.error('[advanced-settings] Cannot read settings:', error.message);
+            console.error('[advanced-settings] Cannot read settings:', (error as Error).message);
         }
         return settings;
     }
 
-    function validateKind(kind) {
-        if (!SOUND_KINDS.includes(kind)) throw createError(ERROR_CODES.INVALID_SOUND_KIND);
+    function validateKind(kind: string): asserts kind is SoundKind {
+        if (!(SOUND_KINDS as readonly string[]).includes(kind))
+            throw createError(ERROR_CODES.INVALID_SOUND_KIND);
     }
 
-    function validatePath(value) {
+    function validatePath(value: unknown): string {
         if (typeof value !== 'string') throw createError(ERROR_CODES.INVALID_PATH);
         if (!value) return '';
         if (!path.isAbsolute(value)) throw createError(ERROR_CODES.ABSOLUTE_PATH_REQUIRED);
@@ -124,7 +138,7 @@ function createStore(userDataDir) {
         return path.normalize(value);
     }
 
-    function write(settings) {
+    function write(settings: Partial<AdvancedSettings>) {
         fs.mkdirSync(userDataDir, { recursive: true });
         const merged = { ...readRaw(), ...settings };
         const temporary = filename + '.tmp';
@@ -133,17 +147,17 @@ function createStore(userDataDir) {
         return merged;
     }
 
-    function save(kind, value) {
+    function save(kind: string, value: unknown) {
         validateKind(kind);
         const validated = validatePath(value);
         return write({ ...read(), [kind]: validated });
     }
 
-    function setKeepRecalled(value) {
+    function setKeepRecalled(value: unknown) {
         if (typeof value !== 'boolean') throw createError(ERROR_CODES.INVALID_VALUE);
         return write({ ...read(), keepRecalled: value });
     }
-    function saveScreenshotDelay(kind, value) {
+    function saveScreenshotDelay(kind: string, value: unknown) {
         let key;
         let fallback;
         if (kind === 'withZalo') {
@@ -162,7 +176,7 @@ function createStore(userDataDir) {
 
     function soundUrls() {
         const settings = read();
-        const urls = {};
+        const urls: Partial<Record<SoundKind, string>> = {};
         for (const kind of SOUND_KINDS) {
             try {
                 const value = validatePath(settings[kind]);

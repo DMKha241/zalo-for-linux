@@ -18,11 +18,11 @@ const CREATE_GROUP_PATH = /^\/creategroup(?:\/|$)/i;
 const BARE_PHONE_PATH = /^\/\+?(\d+)$/;
 const USERNAME_PATH = /^\/(.+)$/;
 
-function normalizePath(pathname) {
+function normalizePath(pathname: string): string {
     return pathname.replace(/^\/+/, '/');
 }
 
-function normalizeHostedPath(url) {
+function normalizeHostedPath(url: URL): string | null {
     const path = normalizePath(url.pathname);
     const suffix = `${url.search}${url.hash}`;
     let match;
@@ -44,7 +44,7 @@ function normalizeHostedPath(url) {
     return null;
 }
 
-function normalizeDeepLink(value) {
+function normalizeDeepLink(value: unknown): string | null {
     if (typeof value !== 'string' || value.length === 0) return null;
 
     let url;
@@ -92,7 +92,7 @@ function normalizeDeepLink(value) {
 // Mutates the argument array in place so Zalo's parser sees
 // ["--", "zalo://..."]. Returns the normalized URL, or null when the command
 // line carries nothing Zalo's deep-link flow can open.
-function prepareArguments(args) {
+function prepareArguments(args: unknown[]): string | null {
     if (!Array.isArray(args)) return null;
 
     for (let index = 0; index < args.length; index++) {

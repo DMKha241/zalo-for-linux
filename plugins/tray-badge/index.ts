@@ -14,7 +14,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { renderTrayBadge, decodePng } = require('./badge-icon');
 
 interface BadgeWindow {
     on(event: 'page-title-updated', listener: (event: unknown, title: string) => void): unknown;
@@ -40,6 +39,25 @@ interface BadgeTray {
 
 interface NativeImageModule {
     createFromBuffer(buffer: Buffer): unknown;
+    createFromBitmap?(
+        buffer: Buffer,
+        options: { width: number; height: number; scaleFactor?: number },
+    ): unknown;
+}
+
+interface DecodedImage {
+    width: number;
+    height: number;
+    data: Uint8Array;
+}
+
+interface BadgeIconModule {
+    renderTrayBadge(basePngBuffer: Buffer, count: number): Buffer;
+    renderTrayBadgeBitmap(
+        baseImage: DecodedImage,
+        count: number,
+    ): { width: number; height: number; data: Buffer };
+    decodePng(buffer: Buffer): DecodedImage;
 }
 
 interface TrayBadgeContext {
@@ -61,17 +79,30 @@ const BASE_CANDIDATES = [
     'pc-dist/favicon-512x512.png',
 ];
 
+const RENDER_DELAY_MS = 200;
+
 let _tray: BadgeTray | null = null;
 let _nativeImage: NativeImageModule | null = null;
 let _iconPath: string | null = null;
+let _baseIconPaths: string[] = [];
 let _baseBuffer: Buffer | null = null;
+let _badgeIcon: BadgeIconModule | null = null;
 let _lastCount = 0;
+let _pendingCount = 0;
+let _renderTimer: ReturnType<typeof setTimeout> | null = null;
+
+function badgeIcon(): BadgeIconModule {
+    if (!_badgeIcon) _badgeIcon = require('./badge-icon') as BadgeIconModule;
+    return _badgeIcon;
+}
 
 function register({ app, ipcMain, tray, nativeImage, appDir, iconPath }: TrayBadgeContext): void {
     if (process.platform !== 'linux' || !tray) return;
 
-    const baseBuffer = readBaseIcon(appDir);
-    if (!baseBuffer) {
+    // Resolve the files now (cheap) but defer the PNG decode until a badge is
+    // actually needed, so a quiet startup does not pay for zlib/the icon.
+    const baseIconPaths = findBaseIcons(appDir);
+    if (!baseIconPaths.length) {
         console.warn('tray-badge: no usable base icon, tray badge disabled');
         return;
     }
@@ -79,7 +110,7 @@ function register({ app, ipcMain, tray, nativeImage, appDir, iconPath }: TrayBad
     _tray = tray;
     _nativeImage = nativeImage;
     _iconPath = iconPath;
-    _baseBuffer = baseBuffer;
+    _baseIconPaths = baseIconPaths;
 
     app.setBadgeCount = (count?: number): boolean => {
         try {
@@ -107,17 +138,63 @@ function register({ app, ipcMain, tray, nativeImage, appDir, iconPath }: TrayBad
     });
 }
 
-function readBaseIcon(appDir: string): Buffer | null {
-    for (const rel of BASE_CANDIDATES) {
+function findBaseIcons(appDir: string): string[] {
+    return BASE_CANDIDATES.map((rel) => path.join(appDir, rel)).filter((file) =>
+        fs.existsSync(file),
+    );
+}
+
+function ensureBaseBuffer(): Buffer | null {
+    if (_baseBuffer) return _baseBuffer;
+    const icon = badgeIcon();
+    for (const file of _baseIconPaths) {
         try {
-            const buffer = fs.readFileSync(path.join(appDir, rel));
-            decodePng(buffer);
+            const buffer = fs.readFileSync(file);
+            icon.decodePng(buffer); // validate once; the PNG stays small in memory
+            _baseBuffer = buffer;
             return buffer;
         } catch {
             // Missing, or an encoding the decoder does not handle; try the next.
         }
     }
+    console.warn('tray-badge: no usable base icon, tray badge disabled');
+    _baseIconPaths = [];
     return null;
+}
+
+function applyCount(count: number): void {
+    if (!_tray || _tray.isDestroyed() || !_nativeImage || count <= 0) return;
+    const baseBuffer = ensureBaseBuffer();
+    if (!baseBuffer) {
+        _tray.setImage(_iconPath);
+        return;
+    }
+
+    const icon = badgeIcon();
+    if (typeof _nativeImage.createFromBitmap === 'function') {
+        const bitmap = icon.renderTrayBadgeBitmap(icon.decodePng(baseBuffer), count);
+        _tray.setImage(
+            _nativeImage.createFromBitmap(bitmap.data, {
+                width: bitmap.width,
+                height: bitmap.height,
+            }),
+        );
+        return;
+    }
+
+    // Older Electron: keep the PNG path as a fallback.
+    _tray.setImage(_nativeImage.createFromBuffer(icon.renderTrayBadge(baseBuffer, count)));
+}
+
+function flushCount(): void {
+    _renderTimer = null;
+    const count = _pendingCount;
+    if (!count) return;
+    try {
+        applyCount(count);
+    } catch (error) {
+        console.error('tray-badge: update failed', error);
+    }
 }
 
 function setCount(rawCount: unknown): void {
@@ -128,11 +205,22 @@ function setCount(rawCount: unknown): void {
     // main.js destroys the tray on quit, before the final zero count arrives.
     if (!_tray || _tray.isDestroyed() || !_nativeImage) return;
 
-    _tray.setImage(
-        count > 0 && _baseBuffer
-            ? _nativeImage.createFromBuffer(renderTrayBadge(_baseBuffer, count))
-            : _iconPath,
-    );
+    if (count === 0) {
+        _pendingCount = 0;
+        if (_renderTimer) {
+            clearTimeout(_renderTimer);
+            _renderTimer = null;
+        }
+        _tray.setImage(_iconPath);
+        return;
+    }
+
+    // Unread counts often arrive in bursts (one per message). Render only the
+    // final value; the badge is decorative and a 200 ms delay is invisible.
+    _pendingCount = count;
+    if (_renderTimer) return;
+    _renderTimer = setTimeout(flushCount, RENDER_DELAY_MS);
+    if (typeof _renderTimer.unref === 'function') _renderTimer.unref();
 }
 
 function normalizeCount(rawCount: unknown): number {
@@ -151,4 +239,4 @@ function parseTitleCount(title: unknown): number | null {
     return normalizeCount(match[1]);
 }
 
-module.exports = { register, _private: { normalizeCount, parseTitleCount } };
+module.exports = { register, _private: { normalizeCount, parseTitleCount, RENDER_DELAY_MS } };

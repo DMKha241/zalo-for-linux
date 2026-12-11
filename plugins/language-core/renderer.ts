@@ -1,5 +1,35 @@
-// @ts-nocheck
-(function installZaloLanguageCore(global) {
+type LanguageLocale = 'vi' | 'en';
+
+interface LanguageUpdateRequest {
+    type: 'LANGUAGE_UPDATE_REQUEST';
+    requestId: string;
+    locale: LanguageLocale;
+    previousLocale: LanguageLocale | null;
+    source: string;
+    timestamp: number;
+}
+
+interface LanguageBridgeState {
+    version: 1;
+    locale: LanguageLocale;
+    timestamp: number;
+}
+
+interface LanguageSource {
+    default?: unknown;
+    getCurrentLanguageName(): string;
+    currentLanguage(): number;
+    callUpdate(callback: () => void): void;
+    removeUpdate(callback: () => void): void;
+}
+
+interface RegisteredPlugin {
+    id: string;
+    handler: (request: LanguageUpdateRequest) => unknown;
+    lastRequestId: string | null;
+}
+
+(function installZaloLanguageCore(global: Window & typeof globalThis) {
     'use strict';
     if (!global || !global.document) return;
     if (Object.prototype.hasOwnProperty.call(global, 'ZaloLanguage')) {
@@ -8,32 +38,32 @@
         );
         return;
     }
-    var LOCALES = ['vi', 'en'];
+    var LOCALES = ['vi', 'en'] as const;
     var PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-    var registry = new Map();
-    var currentLocale = null;
-    var sourceMode = 'unavailable';
-    var bridgeKind = 'unavailable';
-    var sourceObject = null;
-    var sourceCallback = null;
-    var bridgeListener = null;
+    var registry = new Map<string, RegisteredPlugin>();
+    var currentLocale: LanguageLocale | null = null;
+    var sourceMode = 'unavailable' as string;
+    var bridgeKind = 'unavailable' as string;
+    var sourceObject: LanguageSource | null = null;
+    var sourceCallback: (() => void) | null = null;
+    var bridgeListener: ((event: Event) => void) | null = null;
     var latestBridgeTimestamp = 0;
     var requestSequence = 0;
-    var lastRequestId = null;
+    var lastRequestId: string | null = null;
     var dispatchErrors = 0;
     var dispatchCount = 0;
     var destroyed = false;
 
-    function isLocale(value) {
-        return LOCALES.indexOf(value) !== -1;
+    function isLocale(value: unknown): value is LanguageLocale {
+        return LOCALES.indexOf(value as LanguageLocale) !== -1;
     }
-    function normalizeSource(candidate) {
+    function normalizeSource(candidate: unknown): LanguageSource | null {
         if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function'))
             return null;
-        var value =
-            candidate.default && typeof candidate.default === 'object'
-                ? candidate.default
-                : candidate;
+        var record = candidate as { default?: unknown };
+        var value = (
+            record.default && typeof record.default === 'object' ? record.default : candidate
+        ) as LanguageSource;
         return typeof value.getCurrentLanguageName === 'function' &&
             typeof value.currentLanguage === 'function' &&
             typeof value.callUpdate === 'function' &&
@@ -44,7 +74,7 @@
     // Zalo's getter maps every unknown index (including its startup sentinel -1)
     // to Vietnamese. Validate the underlying enum before trusting that getter.
     // In the source bundle LANG_INDEX_VI=0 and LANG_INDEX_EN=1.
-    function readSourceLocale(source) {
+    function readSourceLocale(source: LanguageSource): LanguageLocale | null {
         var index = source.currentLanguage();
         if (index !== 0 && index !== 1) return null;
         var locale = source.getCurrentLanguageName();
@@ -52,13 +82,13 @@
     }
     // Read-only discovery: inspect only Webpack caches already exposed by Zalo.
     // Never push chunks, invoke module loaders, patch functions, or write Zalo state.
-    function discoverLanguageSource() {
+    function discoverLanguageSource(): LanguageSource | null {
         var direct =
             normalizeSource(global.ZaloLanguageManager) ||
             normalizeSource(global.zaloLanguageManager);
         if (direct) return direct;
         var runtimes = [global.__webpack_require__, global.webpackRequire];
-        var matches = [];
+        var matches: LanguageSource[] = [];
         for (var r = 0; r < runtimes.length; r++) {
             var runtime = runtimes[r];
             if (!runtime || !runtime.c || typeof runtime.c !== 'object') continue;
@@ -66,26 +96,32 @@
             for (var i = 0; i < ids.length; i++) {
                 var record = runtime.c[ids[i]];
                 var exports = record && record.exports;
+                var candidate = exports as { default?: unknown } | null | undefined;
                 var source =
-                    normalizeSource(exports) || normalizeSource(exports && exports.default);
+                    normalizeSource(exports) || normalizeSource(candidate && candidate.default);
                 if (source && matches.indexOf(source) === -1) matches.push(source);
             }
         }
         return matches.length === 1 ? matches[0] : null;
     }
-    function normalizeBridgeState(value) {
+    function normalizeBridgeState(value: unknown): LanguageBridgeState | null {
+        const candidate = value as Partial<LanguageBridgeState> | null;
         if (
-            !value ||
-            value.version !== 1 ||
-            !isLocale(value.locale) ||
-            !Number.isFinite(value.timestamp) ||
-            value.timestamp < latestBridgeTimestamp
+            !candidate ||
+            candidate.version !== 1 ||
+            !isLocale(candidate.locale) ||
+            !Number.isFinite(candidate.timestamp) ||
+            Number(candidate.timestamp) < latestBridgeTimestamp
         )
             return null;
-        latestBridgeTimestamp = value.timestamp;
-        return value;
+        latestBridgeTimestamp = Number(candidate.timestamp);
+        return candidate as LanguageBridgeState;
     }
-    function createRequest(locale, previousLocale, source) {
+    function createRequest(
+        locale: LanguageLocale,
+        previousLocale: LanguageLocale | null,
+        source: string,
+    ): LanguageUpdateRequest {
         requestSequence += 1;
         var now = Date.now();
         return Object.freeze({
@@ -97,7 +133,7 @@
             timestamp: now,
         });
     }
-    function dispatchToPlugin(plugin, request) {
+    function dispatchToPlugin(plugin: RegisteredPlugin, request: LanguageUpdateRequest): void {
         if (
             !plugin ||
             registry.get(plugin.id) !== plugin ||
@@ -108,7 +144,7 @@
         plugin.lastRequestId = request.requestId;
         dispatchCount += 1;
         try {
-            var result = plugin.handler(request);
+            var result = plugin.handler(request) as PromiseLike<unknown> | null | undefined;
             if (result && typeof result.then === 'function') {
                 Promise.resolve(result).catch(function (error) {
                     dispatchErrors += 1;
@@ -126,7 +162,7 @@
             );
         }
     }
-    function broadcast(locale, source, forceInitial) {
+    function broadcast(locale: unknown, source: string, forceInitial: boolean): boolean {
         if (!isLocale(locale) || destroyed || (!forceInitial && locale === currentLocale))
             return false;
         var previousLocale = currentLocale;
@@ -152,20 +188,21 @@
         });
         return true;
     }
-    function onPatchedBridgeChange(event) {
+    function onPatchedBridgeChange(event: Event | null): void {
         var snapshot = global.__ZALO_LANGUAGE_BRIDGE__;
         // Zalo Locale Bridge publishes the same object as both snapshot and event.detail.
         // Ignore detached/fabricated event payloads; the page snapshot is authoritative.
-        if (event && event.detail && event.detail !== snapshot) return;
+        const detail = event ? (event as Event & { detail?: unknown }).detail : undefined;
+        if (detail && detail !== snapshot) return;
         var state = normalizeBridgeState(snapshot);
         if (!state) return;
         bridgeKind = 'zalo-locale-bridge';
         broadcast(state.locale, 'zalo', false);
     }
-    function attachPatchedBridge() {
+    function attachPatchedBridge(): boolean {
         if (typeof global.addEventListener === 'function') {
             bridgeListener = onPatchedBridgeChange;
-            global.addEventListener('zalo-language:changed', bridgeListener);
+            global.addEventListener('zalo-language:changed', bridgeListener as EventListener);
         }
         var state = normalizeBridgeState(global.__ZALO_LANGUAGE_BRIDGE__);
         if (!state) return false;
@@ -173,7 +210,7 @@
         broadcast(state.locale, 'zalo', true);
         return true;
     }
-    function onSourceUpdate() {
+    function onSourceUpdate(): void {
         if (!sourceObject || destroyed) return;
         try {
             var locale = readSourceLocale(sourceObject);
@@ -182,7 +219,7 @@
             console.warn('[ZaloLanguage] Cannot read Zalo locale:', error);
         }
     }
-    function attachSource(source) {
+    function attachSource(source: LanguageSource): boolean {
         if (!source || source === sourceObject || destroyed) return false;
         sourceObject = source;
         sourceCallback = onSourceUpdate;
@@ -204,7 +241,10 @@
             return false;
         }
     }
-    function registerPlugin(options) {
+    function registerPlugin(options: {
+        id?: unknown;
+        onLanguageUpdateRequest?: unknown;
+    }): () => boolean {
         if (destroyed) throw new Error('Language Core is shutting down');
         if (!options || typeof options !== 'object') {
             throw new TypeError('Plugin registration options are required');
@@ -217,9 +257,9 @@
         if (typeof options.onLanguageUpdateRequest !== 'function') {
             throw new TypeError('onLanguageUpdateRequest must be a function');
         }
-        var plugin = {
+        var plugin: RegisteredPlugin = {
             id: id,
-            handler: options.onLanguageUpdateRequest,
+            handler: options.onLanguageUpdateRequest as (request: LanguageUpdateRequest) => unknown,
             lastRequestId: null,
         };
         registry.set(id, plugin);
@@ -230,11 +270,12 @@
         return function unregisterPlugin() {
             if (!active) return false;
             active = false;
-            if (registry.get(id) !== plugin) return false;
-            return registry.delete(id);
+            const pluginId = id as string;
+            if (registry.get(pluginId) !== plugin) return false;
+            return registry.delete(pluginId);
         };
     }
-    function getStatus() {
+    function getStatus(): Record<string, unknown> {
         return Object.freeze({
             ready: currentLocale !== null,
             locale: currentLocale,
@@ -259,7 +300,7 @@
         writable: false,
         value: api,
     });
-    function cleanup() {
+    function cleanup(): void {
         if (destroyed) return;
         destroyed = true;
         if (sourceObject && sourceCallback) {
@@ -268,7 +309,7 @@
             } catch (_) {}
         }
         if (bridgeListener && global.removeEventListener) {
-            global.removeEventListener('zalo-language:changed', bridgeListener);
+            global.removeEventListener('zalo-language:changed', bridgeListener as EventListener);
         }
         registry.clear();
     }

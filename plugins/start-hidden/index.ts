@@ -27,7 +27,29 @@ const DEFAULT_SETTLE_MS = 3000;
 // Never suppress longer than this, even if Zalo never tried to show.
 const DEFAULT_MAX_MS = 60000;
 
-function isStartHiddenRequested(argv = process.argv) {
+interface TimerApi {
+    setTimeout(callback: () => void, delayMs: number): unknown;
+    clearTimeout(timer: unknown): void;
+}
+
+interface ControlledWindow {
+    isDestroyed(): boolean;
+    isVisible(): boolean;
+    hide(): void;
+    on(event: 'show', listener: () => void): unknown;
+    removeListener(event: 'show', listener: () => void): unknown;
+    [name: string]: unknown;
+}
+
+interface StartHiddenOptions {
+    argv?: string[];
+    settleMs?: number;
+    maxMs?: number;
+    timers?: TimerApi;
+    onMaximize?: (() => void) | null;
+}
+
+function isStartHiddenRequested(argv: readonly string[] = process.argv): boolean {
     return argv.some((arg) => HIDDEN_FLAGS.includes(arg));
 }
 
@@ -37,13 +59,13 @@ function createStartHiddenController({
     maxMs = DEFAULT_MAX_MS,
     timers = { setTimeout, clearTimeout },
     onMaximize = null,
-} = {}) {
+}: StartHiddenOptions = {}) {
     const enabled = isStartHiddenRequested(argv);
     let released = !enabled;
-    let win = null;
-    let originals = null;
-    let settleTimer = null;
-    let maxTimer = null;
+    let win: ControlledWindow | null = null;
+    let originals: Record<string, unknown> | null = null;
+    let settleTimer: unknown = null;
+    let maxTimer: unknown = null;
 
     function onSuppressedShow() {
         if (!settleTimer) settleTimer = timers.setTimeout(release, settleMs);
@@ -56,7 +78,7 @@ function createStartHiddenController({
     }
 
     // Take control of the main window. Returns true if it was kept hidden.
-    function attach(target) {
+    function attach(target: ControlledWindow): boolean {
         if (released || win || !target || target.isDestroyed()) return false;
         win = target;
 
@@ -65,11 +87,13 @@ function createStartHiddenController({
             originals[name] = win[name];
             win[name] = () => onSuppressedShow();
         }
-        originals[SUPPRESSED_MAXIMIZE] = win[SUPPRESSED_MAXIMIZE];
-        win[SUPPRESSED_MAXIMIZE] = () => {
-            if (onMaximize) onMaximize();
-            onSuppressedShow();
-        };
+        if (originals) {
+            originals[SUPPRESSED_MAXIMIZE] = win[SUPPRESSED_MAXIMIZE];
+            win[SUPPRESSED_MAXIMIZE] = () => {
+                if (onMaximize) onMaximize();
+                onSuppressedShow();
+            };
+        }
         win.on('show', onShow);
         maxTimer = timers.setTimeout(release, maxMs);
 
@@ -87,7 +111,7 @@ function createStartHiddenController({
 
         win.removeListener('show', onShow);
         if (!win.isDestroyed()) {
-            for (const name of Object.keys(originals)) win[name] = originals[name];
+            if (originals) for (const name of Object.keys(originals)) win[name] = originals[name];
         }
     }
 

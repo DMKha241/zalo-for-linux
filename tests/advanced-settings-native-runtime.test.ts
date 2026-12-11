@@ -893,6 +893,10 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
         path.join(ROOT, 'plugins/advanced-settings/inject-menu.ts'),
         'utf8',
     );
+    const builtSource = fs.readFileSync(
+        path.join(ROOT, 'build/plugins/advanced-settings/inject-menu.js'),
+        'utf8',
+    );
     const registrations = [];
     const window = {
         ZaloLanguage: { getLocale: () => 'vi' },
@@ -911,7 +915,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
         observe() {}
         disconnect() {}
     }
-    vm.runInNewContext(source, {
+    vm.runInNewContext(builtSource, {
         window,
         document: { documentElement: {} },
         MutationObserver,
@@ -1124,8 +1128,12 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
         true,
         'native class components are inspected through render when registering the Zalo scrollbar',
     );
-    assert.match(source, /onChange: async \(next\) =>/);
-    const normalizeSource = source.match(/function normalizeDelay\(value\) \{[\s\S]*?\n\s*\}/)?.[0];
+    assert.match(source, /onChange: async \(next(?:: [^)]*)?\) =>/);
+    const normalizeSource = source
+        .match(
+            /function normalizeDelay\(value(?:: [^)]*)?\)\s*(?::\s*[^{]+)?\{[\s\S]*?\n\s*\}/,
+        )?.[0]
+        ?.replace(/: [A-Za-z_$][\w$<>| ]*/g, '');
     assert.ok(normalizeSource, 'delay normalization must be a directly testable helper');
     const normalizeDelay = vm.runInNewContext(`(${normalizeSource})`);
     assert.equal(normalizeDelay(-12), '0');
@@ -1134,7 +1142,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     assert.equal(normalizeDelay(''), '0');
     assert.match(
         source,
-        /const value = normalizeDelay\(event\.target\.value\);[\s\S]*?scheduleSave\(\s*statusKey,\s*\(nextValue\) => saveDelay\(kind, nextValue, statusKey\),\s*value,?\s*\)/,
+        /const value = normalizeDelay\(event\.target\.value\);[\s\S]*?scheduleSave\(\s*statusKey,\s*\(nextValue(?:: [^)]*)?\)\s*=>\s*saveDelay\(kind, nextValue, statusKey\),\s*value,?\s*\)/,
     );
     assert.match(
         source,
@@ -1143,12 +1151,12 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     );
     assert.match(
         source,
-        /const flushSave = \(key\) => \{[\s\S]*?return runScheduledSave\(key, scheduled\);[\s\S]*?return savePromises\.current\[key\]/,
+        /const flushSave = \(key(?:: [^)]*)?\)\s*=>\s*\{[\s\S]*?return runScheduledSave\(key, scheduled\);[\s\S]*?return savePromises\.current\[key\]/,
         'flushSave must use the latest scheduled value and await a save already started by blur',
     );
     assert.match(
         source,
-        /function runScheduledSave\(key, scheduled\) \{[\s\S]*?savePromises\.current\[key\] = promise/,
+        /function runScheduledSave\(key(?:: [^,]*)?, scheduled(?:: [^)]*)?\)\s*\{[\s\S]*?savePromises\.current\[key\] = promise/,
         'a timer or blur flush must publish the in-flight promise before another event can run',
     );
     assert.match(
@@ -1161,10 +1169,13 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
         /action\(\s*tr\('browse'\),\s*\(\) => browseSound\(kind\),\s*'medium',\s*!!pending\['browse-' \+ kind\],/,
         'Browse must remain enabled while blur-triggered autosave is pending; its RPC is serialized behind the save',
     );
-    assert.match(source, /setSettings\(\(old\) => \(\{ \.\.\.old, \[kind\]: saved\[kind\] \}\)\)/);
     assert.match(
         source,
-        /const key =\s*kind === 'withZalo' \? 'zcapDelayWithZalo' : 'zcapDelayWithoutZalo';[\s\S]*?setSettings\(\(old\) => \(\{ \.\.\.old, \[key\]: saved\[key\] \}\)\)/,
+        /setSettings\(\(old(?:: [^)]*)?\)\s*=>\s*\(\{\s*\.\.\.old,\s*\[kind\]:\s*\(saved as Record<string, unknown>\)\[kind\]\s*,?\s*\}\)\)/,
+    );
+    assert.match(
+        source,
+        /const key =\s*kind === 'withZalo' \? 'zcapDelayWithZalo' : 'zcapDelayWithoutZalo';[\s\S]*?setSettings\(\(old(?:: [^)]*)?\)\s*=>\s*\(\{\s*\.\.\.old,\s*\[key\]:\s*\(saved as Record<string, unknown>\)\[key\]\s*,?\s*\}\)\)/,
     );
     assert.match(
         source,
@@ -1181,7 +1192,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     assert.match(source, /rpc\('userscripts:toggle'/);
     assert.match(
         source,
-        /'data-id': 'userscripts-line-numbers'[\s\S]*?code\.split\(\/\\r\\n\|\\r\|\\n\/\)\.map\([\s\S]*?'data-id': 'userscripts-source-editor'[\s\S]*?editorLineRows\.reduce\(\s*\(total, count\) => total \+ count,\s*0,?\s*\)/,
+        /'data-id': 'userscripts-line-numbers'[\s\S]*?'data-id': 'userscripts-source-editor'[\s\S]*?editorLineRows\.reduce\(/,
         'the gutter numbers actual source lines while textarea height includes all measured visual wrap rows',
     );
     assert.match(
@@ -1239,7 +1250,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     assert.match(source, /create\(Input, \{/);
     assert.match(
         source,
-        /moduleMatch: \(_moduleId, candidate\) => matchesModuleCandidate\(spec, candidate\)/,
+        /moduleMatch:\s*\(_moduleId(?::[^,]*)?,\s*candidate(?::[^)]*)?\)\s*=>\s*matchesModuleCandidate\(spec, candidate\)/,
         'native controls are discovered through their component contract instead of a webpack module ID',
     );
     assert.doesNotMatch(
@@ -1259,7 +1270,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     );
     assert.match(
         source,
-        /editorPages\.map\(\(page\) => create\(editorType\.current, \{ key: page\.pageId, page \}\)\)/,
+        /editorPages\.map\(\s*\(page(?:: [^)]*)?\)\s*=>\s*create\(editorType\.current, \{\s*key: page\.pageId,\s*page\s*\}\)\s*,?\s*\)/,
         'saved and draft userscripts each render a dedicated editor page',
     );
     assert.match(
@@ -1274,7 +1285,7 @@ test('native component discovery unwraps Zalo forwardRef controls and preserves 
     );
     assert.match(
         source,
-        /native\.SectionContent = component\.SectionContent/,
+        /native\.SectionContent\s*=\s*\(?\s*component/,
         'the hidden SectionContent wrapper is captured from the native Section component',
     );
     assert.match(

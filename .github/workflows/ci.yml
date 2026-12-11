@@ -60,6 +60,9 @@ jobs:
       - name: Type-check TypeScript
         run: npm run typecheck
 
+      - name: Type-check plugins in strict mode
+        run: npm run typecheck:strict
+
       - name: Lint JavaScript/TypeScript
         run: npm run lint
 

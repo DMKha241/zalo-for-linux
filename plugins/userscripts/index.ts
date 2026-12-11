@@ -1,4 +1,3 @@
-// @ts-nocheck
 'use strict';
 
 const crypto = require('crypto');
@@ -7,19 +6,82 @@ const path = require('path');
 const { fileURLToPath } = require('url');
 
 const MAX_SCRIPT_SIZE = 2 * 1024 * 1024;
+const MAX_INJECT_BYTES = 1024 * 1024;
 const ERROR_CODES = Object.freeze({
     EMPTY_SCRIPT: 'USERSCRIPTS_EMPTY_SCRIPT',
     SCRIPT_TOO_LARGE: 'USERSCRIPTS_SCRIPT_TOO_LARGE',
     NAME_TOO_LONG: 'USERSCRIPTS_NAME_TOO_LONG',
     SCRIPT_NOT_FOUND: 'USERSCRIPTS_SCRIPT_NOT_FOUND',
 });
-function createError(code) {
-    const error = new Error(code);
+interface CodedError extends Error {
+    code: string;
+}
+
+function createError(code: string): CodedError {
+    const error = new Error(code) as CodedError;
     error.code = code;
     return error;
 }
-const localeMessages = require('./locale.json').messages;
-const translate = (key, locale) => {
+interface UserscriptMetadata {
+    [key: string]: string | string[] | undefined;
+}
+
+interface StoredScript {
+    id: string;
+    name: string;
+    description: string;
+    version: string;
+    enabled: boolean;
+    code: string;
+    metadata: UserscriptMetadata;
+    createdAt: string;
+    updatedAt: string;
+}
+
+interface UserscriptInput {
+    id?: unknown;
+    name?: unknown;
+    code?: unknown;
+    enabled?: unknown;
+    description?: unknown;
+    version?: unknown;
+}
+
+interface UserscriptSettings {
+    assertManagerSender(event: unknown): void;
+    setUserscriptsHandler(handler: (method: string, args: unknown[]) => unknown): void;
+    getWindow(): unknown;
+    getLocale(): string;
+}
+
+interface UserscriptDialog {
+    showOpenDialog(
+        window: unknown,
+        options: Record<string, unknown>,
+    ): Promise<{ canceled: boolean; filePaths: string[] }>;
+}
+
+interface UserscriptContents {
+    isDestroyed(): boolean;
+    getURL(): string;
+    executeJavaScript(source: string, userGesture?: boolean): Promise<unknown>;
+    on(event: string, listener: () => void): unknown;
+}
+
+interface UserscriptWindow {
+    isDestroyed(): boolean;
+    webContents: UserscriptContents;
+}
+
+interface UserscriptIpcMain {
+    handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): unknown;
+}
+
+const localeMessages = require('./locale.json').messages as Record<
+    string,
+    { vi: string; en: string }
+>;
+const translate = (key: string, locale: string): string => {
     const entry = localeMessages['userscripts.' + key];
     return entry ? entry[locale === 'en' ? 'en' : 'vi'] : key;
 };
@@ -31,13 +93,43 @@ const IPC = {
     importFile: 'userscripts:import-file',
 };
 
-let advancedSettings;
-let storePath;
-let injectedDialog;
-let allowedZaloPages = new Set();
+let advancedSettings: UserscriptSettings | null = null;
+let storePath = '';
+let injectedDialog: UserscriptDialog | null = null;
+let allowedZaloPages = new Set<string>();
 
-function parseMetadata(code) {
-    const metadata = {};
+// readScripts() is called on every dom-ready; stat first and reuse the parsed
+// store while the file is unchanged. Mutation handlers keep using the
+// uncached read so a failed write can never leave stale objects behind.
+let scriptCache: { path: string; mtimeMs: number; size: number; scripts: StoredScript[] } = {
+    path: '',
+    mtimeMs: 0,
+    size: -1,
+    scripts: [],
+};
+
+function readCachedScripts() {
+    let stat;
+    try {
+        stat = fs.statSync(storePath);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+    }
+    if (
+        scriptCache.path === storePath &&
+        scriptCache.mtimeMs === stat.mtimeMs &&
+        scriptCache.size === stat.size
+    ) {
+        return scriptCache.scripts;
+    }
+    const scripts = readScripts();
+    scriptCache = { path: storePath, mtimeMs: stat.mtimeMs, size: stat.size, scripts };
+    return scripts;
+}
+
+function parseMetadata(code: unknown): UserscriptMetadata {
+    const metadata: UserscriptMetadata = {};
     const block = String(code).match(/\/\/\s*==UserScript==([\s\S]*?)\/\/\s*==\/UserScript==/i);
     if (!block) return metadata;
 
@@ -54,16 +146,16 @@ function parseMetadata(code) {
     return metadata;
 }
 
-function metadataValues(metadata, key) {
+function metadataValues(metadata: UserscriptMetadata, key: string): string[] {
     if (metadata[key] === undefined) return [];
     return Array.isArray(metadata[key]) ? metadata[key] : [metadata[key]];
 }
 
-function firstMetadataValue(metadata, key) {
+function firstMetadataValue(metadata: UserscriptMetadata, key: string): string {
     return metadataValues(metadata, key)[0] || '';
 }
 
-function normalizeScript(input, existing) {
+function normalizeScript(input: UserscriptInput, existing: StoredScript | null): StoredScript {
     const code = typeof input.code === 'string' ? input.code : '';
     if (!code.trim()) throw createError(ERROR_CODES.EMPTY_SCRIPT);
     if (Buffer.byteLength(code, 'utf8') > MAX_SCRIPT_SIZE) {
@@ -93,38 +185,41 @@ function normalizeScript(input, existing) {
     };
 }
 
-function readScripts() {
-    let parsed;
+function readScripts(): StoredScript[] {
+    let parsed: unknown;
     try {
         parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
     } catch (error) {
-        if (error.code === 'ENOENT') return [];
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
         console.error('Cannot read userscripts:', error);
         throw new Error('Cannot read Userscripts store; refusing to overwrite it.');
     }
+    const store = parsed as { scripts?: unknown; version?: unknown } | null;
     if (
-        !parsed ||
-        !Array.isArray(parsed.scripts) ||
-        parsed.scripts.some(
-            (script) =>
+        !store ||
+        !Array.isArray(store.scripts) ||
+        store.scripts.some((value: unknown) => {
+            const script = value as Record<string, unknown> | null;
+            return (
                 !script ||
                 typeof script !== 'object' ||
                 Array.isArray(script) ||
                 typeof script.id !== 'string' ||
                 typeof script.name !== 'string' ||
                 typeof script.code !== 'string' ||
-                typeof script.enabled !== 'boolean',
-        )
+                typeof script.enabled !== 'boolean'
+            );
+        })
     ) {
         throw new Error('Invalid Userscripts store; refusing to overwrite it.');
     }
-    if (parsed.version !== undefined && parsed.version !== 1) {
+    if (store.version !== undefined && store.version !== 1) {
         throw new Error('Unsupported Userscripts store version; refusing to overwrite it.');
     }
-    return parsed.scripts;
+    return store.scripts as StoredScript[];
 }
 
-async function writeScripts(scripts) {
+async function writeScripts(scripts: StoredScript[]): Promise<void> {
     await fs.promises.mkdir(path.dirname(storePath), { recursive: true });
     const temporaryPath =
         storePath + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
@@ -141,6 +236,17 @@ async function writeScripts(scripts) {
         await handle.close();
         handle = null;
         await fs.promises.rename(temporaryPath, storePath);
+        try {
+            const stat = fs.statSync(storePath);
+            scriptCache = {
+                path: storePath,
+                mtimeMs: stat.mtimeMs,
+                size: stat.size,
+                scripts,
+            };
+        } catch {
+            scriptCache = { path: '', mtimeMs: 0, size: -1, scripts: [] };
+        }
     } catch (error) {
         failure = error;
     }
@@ -148,12 +254,23 @@ async function writeScripts(scripts) {
     try {
         await fs.promises.unlink(temporaryPath);
     } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     if (failure) throw failure;
 }
 
-function publicScript(script) {
+interface PublicScript {
+    id: string;
+    name: string;
+    description: string;
+    version: string;
+    enabled: boolean;
+    code?: string;
+    createdAt: string;
+    updatedAt: string;
+}
+
+function publicScript(script: StoredScript): PublicScript {
     return {
         id: script.id,
         name: script.name,
@@ -166,16 +283,16 @@ function publicScript(script) {
     };
 }
 
-function assertManagerSender(event) {
-    advancedSettings.assertManagerSender(event);
+function assertManagerSender(event: unknown): void {
+    advancedSettings?.assertManagerSender(event);
 }
 
-function globToRegExp(glob) {
+function globToRegExp(glob: string): RegExp {
     const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
     return new RegExp('^' + escaped + '$');
 }
 
-function scriptMatches(script, realUrl) {
+function scriptMatches(script: StoredScript, realUrl: string): boolean {
     const metadata = script.metadata || parseMetadata(script.code);
     // Desktop Zalo is loaded from a local file. This alias lets normal Zalo-web
     // @match rules work for imported Tampermonkey scripts.
@@ -185,7 +302,7 @@ function scriptMatches(script, realUrl) {
         ...metadataValues(metadata, 'exclude-match'),
         ...metadataValues(metadata, 'exclude'),
     ];
-    const test = (pattern) => {
+    const test = (pattern: string): boolean => {
         try {
             if (pattern === '<all_urls>') return true;
             if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
@@ -205,7 +322,7 @@ function scriptMatches(script, realUrl) {
     return includes.length === 0 || includes.some(test);
 }
 
-function isZaloPageUrl(url) {
+function isZaloPageUrl(url: string): boolean {
     try {
         const parsed = new URL(url);
         return (
@@ -218,7 +335,7 @@ function isZaloPageUrl(url) {
     }
 }
 
-function buildExecution(script) {
+function buildExecution(script: StoredScript): string {
     const info = {
         script: {
             name: script.name,
@@ -260,30 +377,38 @@ ${script.code}
   })();\n//# sourceURL=userscript://${sourceName}.user.js`;
 }
 
-function runEnabledScripts(win) {
+function runEnabledScripts(win: UserscriptWindow): void {
     if (!win || win.isDestroyed()) return;
     const url = win.webContents.getURL();
     if (!isZaloPageUrl(url)) return;
 
     let scripts;
     try {
-        scripts = readScripts();
+        scripts = readCachedScripts();
     } catch (error) {
         console.error(
             '[Userscripts] Skipping script injection because the store is unavailable:',
-            error.message,
+            (error as Error).message,
         );
         return;
     }
+    let injectedBytes = 0;
     for (const script of scripts) {
         if (!script.enabled || !scriptMatches(script, url)) continue;
+        if (injectedBytes + script.code.length > MAX_INJECT_BYTES) {
+            console.warn(
+                '[Userscripts] Per-window injection limit reached; skipping remaining scripts.',
+            );
+            break;
+        }
+        injectedBytes += script.code.length;
         win.webContents.executeJavaScript(buildExecution(script), true).catch((error) => {
             console.error(`Userscript "${script.name}" failed:`, error);
         });
     }
 }
 
-function registerIpc(ipcMain) {
+function registerIpc(ipcMain: UserscriptIpcMain): void {
     ipcMain.handle(IPC.list, (event) => {
         assertManagerSender(event);
         return dispatch('userscripts:list', []);
@@ -306,13 +431,14 @@ function registerIpc(ipcMain) {
     });
 }
 
-function dispatch(method, args) {
+function dispatch(method: string, args: unknown[]): unknown {
     if (method === 'userscripts:list') return readScripts().map(publicScript);
     if (method === 'userscripts:save') {
-        const input = args[0] || {};
+        const input = (args[0] || {}) as UserscriptInput;
         const scripts = readScripts();
-        const index = input.id ? scripts.findIndex((script) => script.id === input.id) : -1;
-        if (input.id && index < 0) throw createError(ERROR_CODES.SCRIPT_NOT_FOUND);
+        const inputId = typeof input.id === 'string' ? input.id : '';
+        const index = inputId ? scripts.findIndex((script) => script.id === inputId) : -1;
+        if (inputId && index < 0) throw createError(ERROR_CODES.SCRIPT_NOT_FOUND);
         const saved = normalizeScript(input, index >= 0 ? scripts[index] : null);
         if (index >= 0) scripts[index] = saved;
         else scripts.unshift(saved);
@@ -349,22 +475,24 @@ function dispatch(method, args) {
                 }
             })();
         if (!activeDialog) return Promise.resolve(null);
+        const settings = advancedSettings;
+        if (!settings) return Promise.resolve(null);
         return activeDialog
-            .showOpenDialog(advancedSettings.getWindow(), {
-                title: translate('importDialogTitle', advancedSettings.getLocale()),
+            .showOpenDialog(settings.getWindow(), {
+                title: translate('importDialogTitle', settings.getLocale()),
                 properties: ['openFile'],
                 filters: [
                     {
-                        name: translate('importFileType', advancedSettings.getLocale()),
+                        name: translate('importFileType', settings.getLocale()),
                         extensions: ['js'],
                     },
                     {
-                        name: translate('allFiles', advancedSettings.getLocale()),
+                        name: translate('allFiles', settings.getLocale()),
                         extensions: ['*'],
                     },
                 ],
             })
-            .then((result) => {
+            .then((result: { canceled: boolean; filePaths: string[] }) => {
                 if (result.canceled || !result.filePaths[0]) return null;
                 const stat = fs.statSync(result.filePaths[0]);
                 if (stat.size > MAX_SCRIPT_SIZE) throw createError(ERROR_CODES.SCRIPT_TOO_LARGE);
@@ -381,7 +509,30 @@ function dispatch(method, args) {
     throw new Error('Unknown Userscripts request.');
 }
 
-function register({ app, ipcMain, advancedSettings: settings, dialog, appDir }) {
+interface UserscriptApp {
+    getPath(name: 'userData'): string;
+    getAppPath?(): string;
+    on(
+        event: 'browser-window-created',
+        listener: (event: unknown, win: UserscriptWindow) => void,
+    ): unknown;
+}
+
+interface UserscriptContext {
+    app: UserscriptApp;
+    ipcMain: UserscriptIpcMain;
+    advancedSettings: UserscriptSettings;
+    dialog?: UserscriptDialog;
+    appDir: string;
+}
+
+function register({
+    app,
+    ipcMain,
+    advancedSettings: settings,
+    dialog,
+    appDir,
+}: UserscriptContext): void {
     advancedSettings = settings;
     if (dialog) injectedDialog = dialog;
     const zaloAppDir =
@@ -396,6 +547,7 @@ function register({ app, ipcMain, advancedSettings: settings, dialog, appDir }) 
         ['index.html', 'child.html'].map((file) => path.resolve(zaloAppDir, 'pc-dist', file)),
     );
     storePath = path.join(app.getPath('userData'), 'userscripts.json');
+    scriptCache = { path: '', mtimeMs: 0, size: -1, scripts: [] };
     registerIpc(ipcMain);
     if (advancedSettings && typeof advancedSettings.setUserscriptsHandler === 'function') {
         advancedSettings.setUserscriptsHandler(dispatch);
